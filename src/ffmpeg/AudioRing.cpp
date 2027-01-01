@@ -36,12 +36,13 @@ void AudioRing::consume(size_t bytes)
         m_spans.pop_front();
 }
 
-void AudioRing::render(uint8_t *out, size_t bytes, int64_t offset, uint64_t generation)
+size_t AudioRing::render(uint8_t *out, size_t bytes, int64_t offset, uint64_t generation)
 {
     std::memset(out, 0, bytes);
     const std::lock_guard lock(m_mutex);
     if (generation != m_generation)
-        return;
+        return 0;
+    size_t rendered = 0;
 
     const int64_t end = offset + static_cast<int64_t>(bytes);
     while (!m_spans.empty() && m_spans.front().offset < end) {
@@ -57,7 +58,9 @@ void AudioRing::render(uint8_t *out, size_t bytes, int64_t offset, uint64_t gene
         std::memcpy(dest, m_buf.data() + m_read, first);
         std::memcpy(dest + first, m_buf.data(), count - first);
         consume(count);
+        rendered += count;
     }
+    return rendered;
 }
 
 size_t AudioRing::readable() const

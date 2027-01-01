@@ -16,6 +16,7 @@ public:
 
     void setImage(const QImage &image);
     void clearImage();
+    bool hasImage() const { return !m_image.isNull(); }
     void setMediaAvailable(bool available);
     void setDropActive(bool active);
     void retranslateUi();

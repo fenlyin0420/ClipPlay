@@ -1,9 +1,10 @@
 # Run after build.ps1. The offscreen Qt platform never displays a desktop window.
+param([string]$PreviewFixture, [string]$QtRoot=$env:QT_ROOT, [string]$FFmpegRoot=$env:FFMPEG_ROOT, [string]$MinGWBin=$env:MINGW_BIN)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot -Parent
-$qt = 'D:\Applications\QT\6.8.0\mingw_64'
-$mingw = 'D:\Applications\QT\Tools\mingw1310_64\bin'
-$ffmpeg = 'D:\Portable Apps\ffmpeg'
+. "$PSScriptRoot/windows-build-env.ps1"
+$e = Resolve-ClipPlayBuildEnv -QtRoot $QtRoot -FFmpegRoot $FFmpegRoot -MinGWBin $MinGWBin -BuildRoot "$Root/build"
+$qt=$e.QtRoot; $mingw=$e.MinGWBin; $ffmpeg=$e.FFmpegRoot
 $build = Join-Path $Root 'build'
 $work = Join-Path $build 'localization-check'
 New-Item -ItemType Directory $work -Force | Out-Null
@@ -26,5 +27,5 @@ $exe = Join-Path $work 'localization_test.exe'
 if ($LASTEXITCODE -ne 0) { throw 'Could not generate test video.' }
 & "$mingw\g++.exe" -std=c++17 -O2 -DUNICODE -D_UNICODE -DNOMINMAX "-I$Root\src" "-I$qt\include" "-I$qt\include\QtCore" "-I$qt\include\QtGui" "-I$qt\include\QtWidgets" "-I$ffmpeg\include" "$Root\tools\localization_test.cpp" @objects "-L$qt\lib" "-L$ffmpeg\lib" -lQt6Widgets -lQt6Gui -lQt6Core -lavformat -lavcodec -lswscale -lswresample -lavutil -lole32 -lmmdevapi -lshell32 -luser32 -lgdi32 -static-libgcc -static-libstdc++ -o $exe
 if ($LASTEXITCODE -ne 0) { throw 'Failed to compile localization test.' }
-& $exe $fixture
+if ($PreviewFixture) { & $exe $fixture $PreviewFixture } else { & $exe $fixture }
 if ($LASTEXITCODE -ne 0) { throw 'Localization regression failed.' }

@@ -10,6 +10,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <cmath>
 
@@ -55,6 +56,9 @@ public:
     void closeMedia();
     bool isOpen() const { return m_fmt != nullptr; }
 
+    // Decode the initial preview while the playback clock and audio stay paused.
+    // Call only after open(), before starting the decoder thread.
+    void startWithPreview();
     void setPaused(bool paused);
     void setRate(double rate);          // 播放倍速 0.1 ~ 16
     void requestSeek(double ptsSec);    // 线程安全，异步生效
@@ -106,17 +110,23 @@ private:
     void closeCodecs();
     void doSeek(double ptsSec);
     void decodeVideoPacket(AVPacket *pkt);
+    void runAudio();
+    bool audioWorkCurrent();
+    bool openAudioReader();
+    void resetAudio(double ptsSec, double rate);
     void decodeAudioPacket(AVPacket *pkt);
     bool queueVideoFrame();
     std::shared_ptr<DecodedFrame> convertVideoFrame(AVFrame *picture, double pts);
     std::shared_ptr<DecodedFrame> takePreviewFrame();
     void queueAudioFrame();
     void flushStretchedAudio();
+    void submitPcm(const int16_t *samples, size_t frames);
     void pushAudio(const int16_t *samples, size_t frames);
     void reinitSws(AVPixelFormat srcFmt, int width, int height);
-    double framePts(AVRational streamTimeBase, double fallbackPts) const;
+    double framePts(const AVFrame *frame, AVRational streamTimeBase, double fallbackPts) const;
     double positionAt(qint64 now) const; // 由 m_ctrlMutex 保护
     void startClockLocked();
+    void maybeStartClockLocked();
     void seekLocked(double ptsSec);
     bool paceWait(double pts, double lead = 0.0);
     static QString avErr(int errnum);
@@ -128,6 +138,11 @@ private:
     int m_audioIdx = -1;
     AVCodecContext *m_vdec = nullptr;
     AVCodecContext *m_adec = nullptr;
+    AVFormatContext *m_audioFmt = nullptr;
+    AVFrame *m_audioFrame = nullptr;
+    AVPacket *m_audioPkt = nullptr;
+    int m_audioReadIdx = -1;
+    uint64_t m_audioWorkerGeneration = 0;
     SwsContext *m_sws = nullptr;
     SwrContext *m_swr = nullptr;
     AVFrame *m_frame = nullptr;
@@ -148,7 +163,6 @@ private:
     QMutex m_qMutex;
     std::deque<std::shared_ptr<DecodedFrame>> m_frames;
     size_t m_frameQueueMax = 60;
-    std::vector<uint8_t> m_rgbBuf; // sws 转换临时缓冲（复用）
     std::optional<double> m_previewTarget;
     double m_previewPts = 0.0;
 
@@ -165,6 +179,8 @@ private:
     QElapsedTimer m_wallTimer;
     double m_clockPts = 0.0;
     qint64 m_clockWallMs = 0;
+    qint64 m_primeDeadlineMs = 0;
+    bool m_clockPriming = false;
     double m_audioClockOrigin = 0.0;
     uint64_t m_audioGeneration = 0;
     bool m_resumeNeedsSeek = false;

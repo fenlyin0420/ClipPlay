@@ -13,6 +13,10 @@
 #include <QTranslator>
 #include <QFile>
 #include <QDebug>
+#include <QElapsedTimer>
+#include <QThread>
+#include <QEvent>
+#include <limits>
 #include "MainWindow.h"
 #include "UiLanguage.h"
 #include "ui/PlayerStyle.h"
@@ -39,6 +43,21 @@ static bool hasHudText(MainWindow &w,const QString &name) {
     for(auto *b:hud->findChildren<QToolButton *>()) if(b->accessibleName()==name) return true;
     return false;
 }
+class FirstShowProbe : public QObject {
+public:
+    explicit FirstShowProbe(VideoWidget *v): video(v) {}
+    bool shown=false, hadFrame=false;
+protected:
+    bool eventFilter(QObject *,QEvent *event) override {
+        if(event->type()==QEvent::Show && !shown){
+            shown=true;
+            hadFrame=video->hasImage();
+        }
+        return false;
+    }
+private:
+    VideoWidget *video;
+};
 int main(int argc,char **argv){
     QApplication app(argc,argv);
     QTemporaryDir settings;
@@ -113,6 +132,48 @@ int main(int argc,char **argv){
         MainWindow w(lang);w.show();QCoreApplication::processEvents();
         CHECK(w.windowTitle()=="ClipPlay" && top(w,"&File"));
         CHECK(w.findChild<QLabel *>("mediaTitle")->isHidden());
+    }
+    {
+        UiLanguage lang(app);
+        MainWindow w(lang);
+        auto *video=w.findChild<VideoWidget *>();
+        CHECK(video && !video->hasImage());
+        FirstShowProbe probe(video);
+        w.installEventFilter(&probe);
+        QElapsedTimer launch;launch.start();
+        w.openFileAtStartup(QString::fromLocal8Bit(argv[1]));
+        CHECK(!w.isVisible()); // no empty/white first window
+        while(!w.isVisible() && launch.elapsed()<2500){
+            QCoreApplication::processEvents();
+            QThread::msleep(2);
+        }
+        CHECK(w.isVisible() && probe.shown && probe.hadFrame);
+        CHECK(video->hasImage() && hasHudText(w,"Pause"));
+        qInfo()<<"PASS: direct-file first show has video frame, startup"<<launch.elapsed()<<"ms";
+        w.removeEventFilter(&probe);
+        w.close();
+    }
+    {
+        UiLanguage lang(app);
+        MainWindow w(lang);
+        w.openFileAtStartup(settings.filePath("missing-test.mp4"));
+        CHECK(w.isVisible() && !w.findChild<VideoWidget *>()->hasImage());
+        w.close();
+    }
+    if(argc>2){
+        DecoderThread decoder;
+        decoder.setAudioEnabled(false);
+        QElapsedTimer launch;launch.start();
+        QString error;
+        CHECK(decoder.open(QString::fromLocal8Bit(argv[2]),&error));
+        const auto openMs=launch.elapsed();
+        decoder.startWithPreview();
+        QImage image;double pts=0;
+        while(!decoder.popFrameIfReady(std::numeric_limits<double>::infinity(),image,pts) &&
+              launch.elapsed()<2500) QThread::msleep(2);
+        CHECK(!image.isNull() && decoder.pausedState() && decoder.position()==0);
+        qInfo()<<"PASS: real-file paused first frame"<<image.size()<<"open"<<openMs<<"ms total"<<launch.elapsed()<<"ms";
+        decoder.closeMedia();
     }
     qInfo()<<"PASS: English and Chinese resources, menu switching, translations, empty header, loaded media, persistent language, clip and playback state preserved.";
     return 0;

@@ -47,6 +47,7 @@
 #include <QTextStream>
 #include <QDir>
 #include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -66,9 +67,11 @@ MainWindow::MainWindow(UiLanguage &language, QWidget *parent)
     using PlayerStyle::Icon;
     setWindowTitle(QApplication::applicationDisplayName());
     setAcceptDrops(true);
+    setAutoFillBackground(true);
     resize(1240, 790);
 
     auto *central = new QWidget(this);
+    central->setAutoFillBackground(true);
     auto *root = new QVBoxLayout(central);
     root->setContentsMargins(kWorkspaceSide, kWorkspaceTop, kDockGap, kWorkspaceBottom);
     root->setSpacing(6);
@@ -694,10 +697,14 @@ void MainWindow::onTick()
 
     QImage img;
     double pts;
-    if (m_decoder.popFrameIfReady(t + 0.002, img, pts)) {
+    // During a direct-file launch, only the paused preview can be queued.
+    const double target = m_startupPending ? std::numeric_limits<double>::infinity() : t + 0.002;
+    if (m_decoder.popFrameIfReady(target, img, pts)) {
         m_lastFrame = img;
         m_lastFramePts = pts;
         m_video->setImage(img);
+        if (m_startupPending)
+            finishStartup();
     }
 }
 
@@ -1035,6 +1042,31 @@ void MainWindow::openFile(const QString &path)
     loadMedia(path);
 }
 
+void MainWindow::openFileAtStartup(const QString &path)
+{
+    // Never expose an unpainted native window during synchronous media probing.
+    // The first decoded frame is prepared with the clock and audio paused.
+    if (!loadMedia(path, false)) {
+        show();
+        return;
+    }
+    m_startupPending = true;
+    // Keep unusual/slow inputs responsive; the viewer is black until a frame arrives.
+    QTimer::singleShot(1200, this, [this] {
+        if (m_startupPending)
+            finishStartup();
+    });
+}
+
+void MainWindow::finishStartup()
+{
+    m_startupPending = false;
+    // Start the clock after showing an already prepared, themed surface.
+    setPlayingUi(true);
+    show();
+    doPlay();
+}
+
 void MainWindow::onOpen()
 {
     if (m_exporter.isRunning())
@@ -1087,14 +1119,14 @@ void MainWindow::rememberFile(const QString &path)
     settings.setValue("file/lastDir", QFileInfo(path).absolutePath());
 }
 
-void MainWindow::loadMedia(const QString &path)
+bool MainWindow::loadMedia(const QString &path, bool playImmediately)
 {
     if (m_exporter.isRunning())
-        return;
+        return false;
     const QFileInfo file(path);
     if (!file.isFile()) {
         statusBar()->showMessage(tr("找不到文件 %1").arg(file.fileName()), 6000);
-        return;
+        return false;
     }
     closeMedia();
 
@@ -1103,9 +1135,11 @@ void MainWindow::loadMedia(const QString &path)
     m_decoder.setAudioEnabled(true);
     m_decoder.setRate(m_rate);
     if (!m_decoder.open(file.absoluteFilePath(), &err)) {
+        if (!playImmediately)
+            show();
         QMessageBox::warning(this, tr("无法打开"), err);
         statusBar()->showMessage(tr("打开失败：%1").arg(err), 6000);
-        return;
+        return false;
     }
 
     m_currentFile = file.absoluteFilePath();
@@ -1123,15 +1157,21 @@ void MainWindow::loadMedia(const QString &path)
     }
 
     updateUiForMedia();
-    m_decoder.start();
-    doPlay();
+    if (playImmediately) {
+        m_decoder.start();
+        doPlay();
+    } else {
+        m_decoder.startWithPreview();
+    }
     m_tickTimer->start();
     if (!m_isFullscreen)
         m_video->setFocus();
+    return true;
 }
 
 void MainWindow::closeMedia()
 {
+    m_startupPending = false;
     m_tickTimer->stop();
     m_decoder.setAudioEnabled(false);
     m_sink.close();

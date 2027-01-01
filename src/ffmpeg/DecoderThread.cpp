@@ -5,8 +5,12 @@
 namespace {
 constexpr size_t kFrameQueueBudgetBytes = 128ull * 1024 * 1024; // 帧队列内存上限
 constexpr double kVideoLeadSeconds = 0.15;
-constexpr qint64 kAudioPrerollMs = 100;
-constexpr double kAudioTimestampTolerance = 0.01;
+constexpr qint64 kAudioPrerollMs = 40; // device queue lead, after decoded PCM is ready
+constexpr qint64 kAudioPrimeTimeoutMs = 400;
+constexpr qint64 kAudioPrimeBufferMs = 80;
+// DVR muxers can jitter AAC timestamps by more than 10 ms without losing samples.
+constexpr double kAudioTimestampTolerance = 0.04;
+constexpr qint64 kAudioReadAheadMs = 800;
 constexpr size_t kAudioFrameBytes = TimeStretch::kChannels * sizeof(int16_t);
 }
 
@@ -28,14 +32,14 @@ QString DecoderThread::avErr(int errnum)
     return QString::fromUtf8(buf);
 }
 
-double DecoderThread::framePts(AVRational streamTimeBase, double fallbackPts) const
+double DecoderThread::framePts(const AVFrame *frame, AVRational streamTimeBase, double fallbackPts) const
 {
-    int64_t ts = m_frame->best_effort_timestamp;
+    int64_t ts = frame->best_effort_timestamp;
     AVRational tb = streamTimeBase;
     if (ts == AV_NOPTS_VALUE) {
-        ts = m_frame->pts;
-        if (m_frame->time_base.num > 0 && m_frame->time_base.den > 0)
-            tb = m_frame->time_base;
+        ts = frame->pts;
+        if (frame->time_base.num > 0 && frame->time_base.den > 0)
+            tb = frame->time_base;
     }
     if (ts == AV_NOPTS_VALUE)
         return fallbackPts;
@@ -50,11 +54,14 @@ void DecoderThread::setAudioRing(AudioRing *ring)
 void DecoderThread::setAudioEnabled(bool enabled)
 {
     m_audioEnabled.store(enabled);
+    QMutexLocker lk(&m_ctrlMutex);
+    maybeStartClockLocked();
+    m_ctrlCond.wakeAll();
 }
 
 double DecoderThread::positionAt(qint64 now) const
 {
-    if (m_paused)
+    if (m_paused || m_clockPriming)
         return m_clockPts;
     return m_clockPts + std::max<qint64>(0, now - m_clockWallMs) * m_rate / 1000.0;
 }
@@ -62,22 +69,39 @@ double DecoderThread::positionAt(qint64 now) const
 AudioPlayback DecoderThread::audioPlayback()
 {
     QMutexLocker lk(&m_ctrlMutex);
-    const qint64 elapsed = m_paused ? 0 : m_wallTimer.elapsed() - m_clockWallMs;
+    maybeStartClockLocked();
+    const qint64 elapsed = (m_paused || m_clockPriming) ? 0 : m_wallTimer.elapsed() - m_clockWallMs;
     const double outputSeconds = (m_clockPts - m_audioClockOrigin) / m_rate + elapsed / 1000.0;
     return {std::llround(outputSeconds * TimeStretch::kSampleRate), m_audioGeneration,
-            !m_paused && m_audioEnabled.load()};
+            !m_paused && !m_clockPriming && m_audioEnabled.load()};
 }
 
 void DecoderThread::startClockLocked()
 {
     m_clockWallMs = m_wallTimer.elapsed();
-    if (!m_paused && m_audioIdx >= 0 && m_audioEnabled.load())
-        m_clockWallMs += kAudioPrerollMs;
+    m_clockPriming = !m_paused && m_audioIdx >= 0 && m_audioEnabled.load() && m_ring;
+    m_primeDeadlineMs = m_clockWallMs + kAudioPrimeTimeoutMs;
+}
+
+void DecoderThread::maybeStartClockLocked()
+{
+    if (!m_clockPriming)
+        return;
+    const qint64 now = m_wallTimer.elapsed();
+    const bool enabled = m_audioEnabled.load() && m_ring;
+    constexpr size_t primeBytes = TimeStretch::kSampleRate * kAudioFrameBytes *
+                                  kAudioPrimeBufferMs / 1000;
+    if (!enabled || now >= m_primeDeadlineMs || m_ring->readable() >= primeBytes) {
+        m_clockPriming = false;
+        m_clockWallMs = now + (enabled ? kAudioPrerollMs : 0);
+        m_ctrlCond.wakeAll();
+    }
 }
 
 double DecoderThread::position()
 {
     QMutexLocker lk(&m_ctrlMutex);
+    maybeStartClockLocked();
     const double pts = positionAt(m_wallTimer.elapsed());
     return m_duration > 0.0 ? std::min(pts, m_duration) : pts;
 }
@@ -92,10 +116,12 @@ bool DecoderThread::paceWait(double pts, double lead)
             continue;
         }
 
+        maybeStartClockLocked();
         const double remaining = pts - lead - positionAt(m_wallTimer.elapsed());
         if (remaining <= 0)
             return true;
-        const auto delay = static_cast<qint64>(std::ceil(remaining * 1000 / m_rate));
+        const auto delay = m_clockPriming ? 8 :
+            static_cast<qint64>(std::ceil(remaining * 1000 / m_rate));
         m_dbgPaceSleep += delay;
         m_ctrlCond.wait(&m_ctrlMutex, QDeadlineTimer(delay, Qt::PreciseTimer));
     }
@@ -109,11 +135,12 @@ void DecoderThread::pushAudio(const int16_t *samples, size_t frames)
     int64_t offset = m_audioOutputFrame * static_cast<int64_t>(kAudioFrameBytes);
     QMutexLocker lk(&m_ctrlMutex);
     while (bytes > 0 && !m_paused && m_audioEnabled.load() && !m_stop.load() &&
-           std::isnan(m_seekTarget.load())) {
+           m_audioWorkerGeneration == m_audioGeneration) {
         const size_t written = m_ring->push(data, bytes, offset);
         data += written;
         bytes -= written;
         offset += written;
+        maybeStartClockLocked();
         if (bytes > 0)
             m_ctrlCond.wait(&m_ctrlMutex, 4);
     }
@@ -264,7 +291,38 @@ bool DecoderThread::openCodecs(QString *errMsg)
         }
     }
 
+    if (m_audioIdx >= 0 && !openAudioReader()) {
+        if (m_audioFmt) avformat_close_input(&m_audioFmt);
+        if (m_audioPkt) av_packet_free(&m_audioPkt);
+        if (m_audioFrame) av_frame_free(&m_audioFrame);
+        if (m_swr) swr_free(&m_swr);
+        if (m_adec) avcodec_free_context(&m_adec);
+        m_audioIdx = m_audioReadIdx = -1;
+    }
+    if (m_audioIdx >= 0)
+        m_fmt->streams[m_audioIdx]->discard = AVDISCARD_ALL;
     return true;
+}
+
+bool DecoderThread::openAudioReader()
+{
+    const QByteArray utf8 = m_path.toUtf8();
+    if (avformat_open_input(&m_audioFmt, utf8.constData(), nullptr, nullptr) < 0)
+        return false;
+    // Most containers already expose the stream table from open_input.
+    if (m_audioIdx >= static_cast<int>(m_audioFmt->nb_streams) &&
+        avformat_find_stream_info(m_audioFmt, nullptr) < 0)
+        return false;
+    if (m_audioIdx >= static_cast<int>(m_audioFmt->nb_streams) ||
+        m_audioFmt->streams[m_audioIdx]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+        return false;
+    m_audioReadIdx = m_audioIdx;
+    for (unsigned i = 0; i < m_audioFmt->nb_streams; ++i)
+        if (static_cast<int>(i) != m_audioReadIdx)
+            m_audioFmt->streams[i]->discard = AVDISCARD_ALL;
+    m_audioPkt = av_packet_alloc();
+    m_audioFrame = av_frame_alloc();
+    return m_audioPkt && m_audioFrame;
 }
 
 void DecoderThread::closeCodecs()
@@ -277,10 +335,13 @@ void DecoderThread::closeCodecs()
     if (m_swr) { swr_free(&m_swr); }
     if (m_vdec) { avcodec_free_context(&m_vdec); }
     if (m_adec) { avcodec_free_context(&m_adec); }
+    if (m_audioFmt) avformat_close_input(&m_audioFmt);
+    if (m_audioPkt) av_packet_free(&m_audioPkt);
+    if (m_audioFrame) av_frame_free(&m_audioFrame);
+    m_audioReadIdx = -1;
     if (m_frame) { av_frame_free(&m_frame); }
     if (m_previewPicture) { av_frame_free(&m_previewPicture); }
     if (m_pkt) { av_packet_free(&m_pkt); }
-    m_rgbBuf.clear();
 }
 
 void DecoderThread::closeMedia()
@@ -299,6 +360,7 @@ void DecoderThread::closeMedia()
         m_paused = true;
         m_clockPts = 0.0;
         m_clockWallMs = m_wallTimer.elapsed();
+        m_clockPriming = false;
         m_audioClockOrigin = 0.0;
         m_resumeNeedsSeek = false;
         if (m_ring)
@@ -320,6 +382,13 @@ void DecoderThread::closeMedia()
     m_audioInputEndPts.reset();
     m_audioOutputFrame = 0;
     m_stretch.reset();
+}
+
+void DecoderThread::startWithPreview()
+{
+    Q_ASSERT(!isRunning());
+    m_previewTarget = 0.0;
+    start();
 }
 
 void DecoderThread::setPaused(bool paused)
@@ -397,7 +466,6 @@ void DecoderThread::reinitSws(AVPixelFormat srcFmt, int width, int height)
     if (m_sws) {
         m_srcFmt = srcFmt;
         m_videoSize = QSize(width, height);
-        m_rgbBuf.assign(static_cast<size_t>(width) * height * 4, 0);
         m_frameQueueMax = std::clamp<size_t>(
             kFrameQueueBudgetBytes / std::max<size_t>(1, static_cast<size_t>(width) * height * 4),
             4, 120);
@@ -420,14 +488,12 @@ void DecoderThread::decodeVideoPacket(AVPacket *pkt)
 
 bool DecoderThread::queueVideoFrame()
 {
-    const double pts = framePts(m_vTimeBase, m_lastVideoPts + 1.0 / m_fps);
+    const double pts = framePts(m_frame, m_vTimeBase, m_lastVideoPts + 1.0 / m_fps);
     m_lastVideoPts = pts;
 
     // 跳转到关键帧后解码到目标位置，保留目标之前最近的一帧供暂停预览。
     const bool preview = m_previewTarget.has_value();
-    const double audioLead = m_audioIdx >= 0 && m_audioEnabled.load() && m_stretch.rate() != 1.0
-                                 ? m_stretch.inputWindowSeconds() : 0.0;
-    if (!preview && !paceWait(pts, kVideoLeadSeconds + audioLead)) {
+    if (!preview && !paceWait(pts, kVideoLeadSeconds)) {
         ++m_dbgDiscard;
         return false;
     }
@@ -481,10 +547,12 @@ std::shared_ptr<DecodedFrame> DecoderThread::convertVideoFrame(AVFrame *picture,
     if (frame->image.isNull())
         return nullptr;
 
-    uint8_t *dst[4] = {m_rgbBuf.data(), nullptr, nullptr, nullptr};
-    int stride[4] = {m_videoSize.width() * 4, 0, 0, 0};
-    sws_scale(m_sws, picture->data, picture->linesize, 0, picture->height, dst, stride);
-    memcpy(frame->image.bits(), m_rgbBuf.data(), m_rgbBuf.size());
+    // Write directly into the owned QImage: avoid allocating and copying
+    // another full-resolution BGRA buffer for every decoded frame.
+    uint8_t *dst[4] = {frame->image.bits(), nullptr, nullptr, nullptr};
+    int stride[4] = {static_cast<int>(frame->image.bytesPerLine()), 0, 0, 0};
+    if (sws_scale(m_sws, picture->data, picture->linesize, 0, picture->height, dst, stride) <= 0)
+        return nullptr;
     frame->pts = pts;
     return frame;
 }
@@ -499,24 +567,97 @@ std::shared_ptr<DecodedFrame> DecoderThread::takePreviewFrame()
     return frame;
 }
 
+bool DecoderThread::audioWorkCurrent()
+{
+    QMutexLocker lk(&m_ctrlMutex);
+    return !m_stop.load() && !m_paused && m_audioEnabled.load() &&
+           m_audioWorkerGeneration == m_audioGeneration;
+}
+
+void DecoderThread::resetAudio(double ptsSec, double rate)
+{
+    const AVRational tb = m_audioFmt->streams[m_audioReadIdx]->time_base;
+    const auto ts = std::llround((ptsSec + m_startPts) / av_q2d(tb));
+    av_seek_frame(m_audioFmt, m_audioReadIdx, ts, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(m_adec);
+    swr_close(m_swr);
+    swr_init(m_swr);
+    m_stretch.setRate(rate);
+    m_stretch.reset();
+    m_audioStartPts = ptsSec;
+    m_audioInputEndPts.reset();
+    m_audioOutputFrame = 0;
+}
+
+void DecoderThread::runAudio()
+{
+    // Audio and video are intentionally separate demux/decoder pipelines.
+    // Some DVR MP4s store a whole second of video before the audio packets;
+    // pacing the video queue must never block the audio producer.
+    bool initialized = false;
+    bool eof = false;
+    constexpr size_t readAheadBytes =
+        TimeStretch::kSampleRate * kAudioFrameBytes * kAudioReadAheadMs / 1000;
+    for (;;) {
+        double target = 0.0;
+        double rate = 1.0;
+        bool reset = false;
+        {
+            QMutexLocker lk(&m_ctrlMutex);
+            for (;;) {
+                if (m_stop.load())
+                    return;
+                const bool changed = !initialized || m_audioWorkerGeneration != m_audioGeneration;
+                if (!m_paused && m_audioEnabled.load() &&
+                    (changed || (!eof && m_ring->readable() < readAheadBytes))) {
+                    if (changed) {
+                        m_audioWorkerGeneration = m_audioGeneration;
+                        target = m_audioClockOrigin;
+                        rate = m_rate;
+                        reset = true;
+                        initialized = true;
+                        eof = false;
+                    }
+                    break;
+                }
+                m_ctrlCond.wait(&m_ctrlMutex, 8);
+            }
+        }
+        if (reset)
+            resetAudio(target, rate);
+        if (!audioWorkCurrent())
+            continue;
+        if (av_read_frame(m_audioFmt, m_audioPkt) < 0) {
+            decodeAudioPacket(nullptr);
+            if (audioWorkCurrent())
+                flushStretchedAudio();
+            eof = true;
+            continue;
+        }
+        if (m_audioPkt->stream_index == m_audioReadIdx)
+            decodeAudioPacket(m_audioPkt);
+        av_packet_unref(m_audioPkt);
+    }
+}
+
 void DecoderThread::decodeAudioPacket(AVPacket *pkt)
 {
-    if (!m_adec || !m_swr || !m_ring || !m_audioEnabled.load() || pausedState())
+    if (!audioWorkCurrent())
         return;
     if (avcodec_send_packet(m_adec, pkt) < 0)
         return;
 
-    while (!m_stop.load() && std::isnan(m_seekTarget.load()) &&
-           avcodec_receive_frame(m_adec, m_frame) == 0) {
+    while (audioWorkCurrent() &&
+           avcodec_receive_frame(m_adec, m_audioFrame) == 0) {
         queueAudioFrame();
     }
 }
 
 void DecoderThread::queueAudioFrame()
 {
-    const AVRational tb = m_fmt->streams[m_audioIdx]->time_base;
-    const double pts = framePts(tb, m_audioInputEndPts.value_or(m_audioStartPts));
-    const double end = pts + static_cast<double>(m_frame->nb_samples) / m_adec->sample_rate;
+    const AVRational tb = m_audioFmt->streams[m_audioReadIdx]->time_base;
+    const double pts = framePts(m_audioFrame, tb, m_audioInputEndPts.value_or(m_audioStartPts));
+    const double end = pts + static_cast<double>(m_audioFrame->nb_samples) / m_adec->sample_rate;
     const bool discontinuity = m_audioInputEndPts &&
         std::fabs(pts - *m_audioInputEndPts) > kAudioTimestampTolerance;
     const double trimBefore = discontinuity ? std::max(m_audioStartPts, *m_audioInputEndPts)
@@ -533,13 +674,13 @@ void DecoderThread::queueAudioFrame()
     }
     const int64_t delay = swr_get_delay(m_swr, m_adec->sample_rate);
     const int outSamples = static_cast<int>(
-        av_rescale_rnd(delay + m_frame->nb_samples, TimeStretch::kSampleRate,
+        av_rescale_rnd(delay + m_audioFrame->nb_samples, TimeStretch::kSampleRate,
                        m_adec->sample_rate, AV_ROUND_UP));
 
     m_swrBuf.resize(static_cast<size_t>(outSamples) * TimeStretch::kChannels);
-    const uint8_t *const *inData = m_frame->extended_data;
+    const uint8_t *const *inData = m_audioFrame->extended_data;
     uint8_t *out[] = {reinterpret_cast<uint8_t *>(m_swrBuf.data())};
-    const int converted = swr_convert(m_swr, out, outSamples, inData, m_frame->nb_samples);
+    const int converted = swr_convert(m_swr, out, outSamples, inData, m_audioFrame->nb_samples);
     if (converted <= 0)
         return;
 
@@ -556,6 +697,13 @@ void DecoderThread::queueAudioFrame()
     const int16_t *samples = m_swrBuf.data() + skip * TimeStretch::kChannels;
     const size_t frames = static_cast<size_t>(converted - skip);
 
+    submitPcm(samples, frames);
+}
+
+void DecoderThread::submitPcm(const int16_t *samples, size_t frames)
+{
+    if (!frames)
+        return;
     if (std::fabs(m_stretch.rate() - 1.0) < 1e-9) {
         pushAudio(samples, frames);
     } else {
@@ -567,11 +715,25 @@ void DecoderThread::queueAudioFrame()
 
 void DecoderThread::flushStretchedAudio()
 {
-    if (m_stretch.rate() == 1.0 || !m_audioInputEndPts || !m_ring)
+    if (!m_audioInputEndPts || !m_ring)
         return;
-    m_stretchBuf.clear();
-    m_stretch.flush(m_stretchBuf);
-    pushAudio(m_stretchBuf.data(), m_stretchBuf.size() / TimeStretch::kChannels);
+    if (m_swr && m_adec) {
+        const auto delay = swr_get_delay(m_swr, m_adec->sample_rate);
+        const int samples = static_cast<int>(av_rescale_rnd(
+            delay, TimeStretch::kSampleRate, m_adec->sample_rate, AV_ROUND_UP));
+        if (samples > 0) {
+            m_swrBuf.resize(static_cast<size_t>(samples) * TimeStretch::kChannels);
+            uint8_t *output[] = {reinterpret_cast<uint8_t *>(m_swrBuf.data())};
+            const int converted = swr_convert(m_swr, output, samples, nullptr, 0);
+            if (converted > 0)
+                submitPcm(m_swrBuf.data(), static_cast<size_t>(converted));
+        }
+    }
+    if (std::fabs(m_stretch.rate() - 1.0) >= 1e-9) {
+        m_stretchBuf.clear();
+        m_stretch.flush(m_stretchBuf);
+        pushAudio(m_stretchBuf.data(), m_stretchBuf.size() / TimeStretch::kChannels);
+    }
 }
 
 void DecoderThread::doSeek(double ptsSec)
@@ -579,27 +741,16 @@ void DecoderThread::doSeek(double ptsSec)
     const int64_t ts = static_cast<int64_t>((ptsSec + m_startPts) * AV_TIME_BASE);
     av_seek_frame(m_fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
     avcodec_flush_buffers(m_vdec);
-    if (m_adec)
-        avcodec_flush_buffers(m_adec);
-    if (m_swr) {
-        swr_close(m_swr);
-        swr_init(m_swr);
-    }
-    m_stretch.reset();
     m_previewTarget = ptsSec;
     av_frame_unref(m_previewPicture);
-    m_audioStartPts = ptsSec;
-    m_audioInputEndPts.reset();
-    m_audioOutputFrame = 0;
     m_lastVideoPts = ptsSec - 1.0 / m_fps;
 }
 
 void DecoderThread::run()
 {
-    {
-        QMutexLocker lk(&m_ctrlMutex);
-        m_stretch.setRate(m_rate);
-    }
+    std::thread audio;
+    if (m_audioFmt && m_ring)
+        audio = std::thread([this] { runAudio(); });
     m_lastVideoPts = -1.0 / m_fps;
 
     while (true) {
@@ -613,8 +764,6 @@ void DecoderThread::run()
             if (m_stop.load())
                 break;
             seek = m_seekTarget.exchange(std::nan(""));
-            if (!std::isnan(seek))
-                m_stretch.setRate(m_rate);
         }
         if (!std::isnan(seek)) {
             doSeek(seek);
@@ -630,9 +779,6 @@ void DecoderThread::run()
                     m_frames.push_back(std::move(preview));
                 }
             }
-            decodeAudioPacket(nullptr);
-            flushStretchedAudio();
-
             const double end = m_duration > 0.0 ? m_duration : m_lastVideoPts + 1.0 / m_fps;
             if (paceWait(end)) {
                 {
@@ -650,11 +796,12 @@ void DecoderThread::run()
 
         if (m_pkt->stream_index == m_videoIdx)
             decodeVideoPacket(m_pkt);
-        else if (m_pkt->stream_index == m_audioIdx)
-            decodeAudioPacket(m_pkt);
         av_packet_unref(m_pkt);
     }
 
+    m_ctrlCond.wakeAll();
+    if (audio.joinable())
+        audio.join();
     closeCodecs();
 }
 

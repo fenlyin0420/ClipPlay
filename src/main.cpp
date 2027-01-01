@@ -36,12 +36,13 @@ int main(int argc, char *argv[])
     PlayerStyle::apply(app);
 
     MainWindow w(language);
-    w.show();
 
     // 支持从文件管理器或命令行打开视频。
     const QStringList args = app.arguments().mid(1);
     if (!args.isEmpty())
-        w.openFile(args.first());
+        w.openFileAtStartup(args.first());
+    else
+        w.show();
 
     return app.exec();
 }

@@ -1,12 +1,19 @@
 # Register the deployed player for the current user. File defaults remain under OS control.
 [CmdletBinding()]
 param(
-    [string]$Executable = (Join-Path (Split-Path $PSScriptRoot -Parent) 'dist\ClipPlay.exe'),
+    [string]$Executable,
     [ValidateSet('auto', 'zh', 'en')]
     [string]$Language = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$Executable) {
+    $root = Split-Path $PSScriptRoot -Parent
+    $Executable = Join-Path $root 'ClipPlay.exe'
+    if (!(Test-Path -LiteralPath $Executable)) {
+        $Executable = Join-Path $root 'dist\ClipPlay.exe'
+    }
+}
 $player = Get-Item -LiteralPath $Executable
 if ($player.PSIsContainer -or $player.Name -ne 'ClipPlay.exe') {
     throw 'Select a deployed ClipPlay.exe.'
@@ -15,9 +22,20 @@ if ($player.PSIsContainer -or $player.Name -ne 'ClipPlay.exe') {
 $chineseName = [string][char]0x526A + [char]0x64AD
 $oldDisplayName = 'ClipPlay / ' + $chineseName
 if ($Language -eq 'auto') {
-    $Language = if ((Get-UICulture).TwoLetterISOLanguageName -eq 'zh') { 'zh' } else { 'en' }
+    $saved = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\ClipPlay\ClipPlay\appearance', 'language', $null)
+    if ($saved -eq 'zh' -or $saved -eq 'en') {
+        $Language = $saved
+    } else {
+        $Language = if ((Get-UICulture).TwoLetterISOLanguageName -eq 'zh') { 'zh' } else { 'en' }
+    }
 }
 $displayName = if ($Language -eq 'zh') { $chineseName } else { 'ClipPlay' }
+$contextName = if ($Language -eq 'zh') {
+    # "Open with ClipPlay", kept ASCII-safe for Windows PowerShell 5.1.
+    [string][char]0x7528 + $chineseName + [char]0x6253 + [char]0x5F00
+} else {
+    'Open with ClipPlay'
+}
 $icon = '"{0}",0' -f $player.FullName
 $command = '"{0}" "%1"' -f $player.FullName
 $classes = 'Software\Classes'
@@ -55,6 +73,21 @@ foreach ($extension in $extensions) {
     Set-UserRegistryValue "$application\SupportedTypes" $extension ''
     if ($extension -ne '.ts') {
         Set-UserRegistryValue "$capabilities\FileAssociations" $extension $progId
+    }
+
+    # Register an extension-specific static verb, independently of the
+    # current default player. .ts is also used for TypeScript, so create
+    # its direct verb only when Windows recognizes it as video.
+    $perceivedType = if ($extension -eq '.ts') {
+        [Microsoft.Win32.Registry]::GetValue("HKEY_CLASSES_ROOT\$extension", 'PerceivedType', $null)
+    } else { 'video' }
+    if ($perceivedType -eq 'video') {
+        $verb = "$classes\SystemFileAssociations\$extension\shell\ClipPlay"
+        Set-UserRegistryValue $verb '' $contextName
+        Set-UserRegistryValue $verb 'MUIVerb' $contextName
+        Set-UserRegistryValue $verb 'Icon' $icon
+        Set-UserRegistryValue $verb 'MultiSelectModel' 'Single'
+        Set-UserRegistryValue "$verb\command" '' $command
     }
 }
 Set-UserRegistryValue 'Software\RegisteredApplications' $registrationName $capabilities

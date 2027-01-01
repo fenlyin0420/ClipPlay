@@ -34,6 +34,7 @@ public:
     ~MainWindow() override;
 
     void openFile(const QString &path);
+    void openFileAtStartup(const QString &path);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -81,7 +82,8 @@ private:
     void doPlay();
     void doPause();
     void doStop();
-    void loadMedia(const QString &path);
+    bool loadMedia(const QString &path, bool playImmediately = true);
+    void finishStartup();
     void closeMedia();
     void updateUiForMedia();
     void updateMediaLabels();
@@ -157,6 +159,7 @@ private:
     bool m_isFullscreen = false;
     bool m_videoClickWasPlaying = false;
     bool m_showSegments = true;
+    bool m_startupPending = false;
     QImage m_lastFrame;
     double m_lastFramePts = 0.0;
 

@@ -13,6 +13,8 @@ VideoWidget::VideoWidget(QWidget *parent)
     : QWidget(parent)
 {
     setMinimumSize(320, 180);
+    // paintEvent covers the entire widget including the empty/loading state.
+    setAttribute(Qt::WA_OpaquePaintEvent);
     setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);
 
