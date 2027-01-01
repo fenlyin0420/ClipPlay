@@ -1,0 +1,10 @@
+build/
+dist/
+*.user
+*.pro.user
+.cache/
+
+# 本地验证视频和编译生成的探测程序
+/tools/*.mp4
+/tools/*.exe
+/tools/list.txt
