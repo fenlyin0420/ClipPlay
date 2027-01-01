@@ -24,4 +24,4 @@ foreach ($dll in Get-ChildItem -LiteralPath $ffmpegBin -Filter "*.dll" -File) {
 }
 Copy-Item -LiteralPath (Join-Path $ffmpegBin "ffmpeg.exe") -Destination $dst -Force
 
-Write-Host "`n构建完成：$dst\VideoPlayer.exe" -ForegroundColor Green
+Write-Host "`n构建完成：$dst\ClipPlay.exe" -ForegroundColor Green

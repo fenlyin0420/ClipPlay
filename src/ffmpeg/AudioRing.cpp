@@ -1,80 +1,75 @@
 #include "AudioRing.h"
 #include <algorithm>
+#include <cstring>
 
-AudioRing::AudioRing(size_t capacityBytes)
+AudioRing::AudioRing(size_t capacityBytes) : m_buf(capacityBytes)
 {
-    setCapacity(capacityBytes);
 }
 
-AudioRing::~AudioRing() = default;
-
-void AudioRing::setCapacity(size_t bytes)
+size_t AudioRing::push(const uint8_t *data, size_t bytes, int64_t offset)
 {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    if (bytes == m_buf.size())
+    const std::lock_guard lock(m_mutex);
+    const size_t added = std::min(bytes, m_buf.size() - m_count);
+    if (added == 0)
+        return 0;
+
+    const size_t first = std::min(added, m_buf.size() - m_write);
+    std::memcpy(m_buf.data() + m_write, data, first);
+    std::memcpy(m_buf.data(), data + first, added - first);
+    m_write = (m_write + added) % m_buf.size();
+    m_count += added;
+    if (!m_spans.empty() && m_spans.back().offset + static_cast<int64_t>(m_spans.back().bytes) == offset)
+        m_spans.back().bytes += added;
+    else
+        m_spans.push_back({offset, added});
+    return added;
+}
+
+void AudioRing::consume(size_t bytes)
+{
+    auto &span = m_spans.front();
+    span.offset += static_cast<int64_t>(bytes);
+    span.bytes -= bytes;
+    m_read = (m_read + bytes) % m_buf.size();
+    m_count -= bytes;
+    if (span.bytes == 0)
+        m_spans.pop_front();
+}
+
+void AudioRing::render(uint8_t *out, size_t bytes, int64_t offset, uint64_t generation)
+{
+    std::memset(out, 0, bytes);
+    const std::lock_guard lock(m_mutex);
+    if (generation != m_generation)
         return;
-    m_buf.assign(bytes, 0);
-    m_r = m_w = m_count = 0;
-}
 
-size_t AudioRing::capacity() const
-{
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_buf.size();
-}
+    const int64_t end = offset + static_cast<int64_t>(bytes);
+    while (!m_spans.empty() && m_spans.front().offset < end) {
+        const auto span = m_spans.front();
+        if (span.offset < offset) {
+            consume(std::min(span.bytes, static_cast<size_t>(offset - span.offset)));
+            continue;
+        }
 
-size_t AudioRing::push(const uint8_t *data, size_t bytes)
-{
-    if (bytes & 1)
-        --bytes; // s16 需要偶数字节
-    std::lock_guard<std::mutex> lk(m_mutex);
-    const size_t freeSpace = m_buf.size() - m_count;
-    const size_t n = std::min(bytes, freeSpace);
-    if (n == 0)
-        return 0;
-
-    size_t first = std::min(n, m_buf.size() - m_w);
-    memcpy(m_buf.data() + m_w, data, first);
-    if (n > first)
-        memcpy(m_buf.data(), data + first, n - first);
-    m_w = (m_w + n) % m_buf.size();
-    m_count += n;
-    m_cv.notify_all();
-    return n;
-}
-
-size_t AudioRing::read(uint8_t *out, size_t maxBytes)
-{
-    if (maxBytes & 1)
-        --maxBytes;
-    std::lock_guard<std::mutex> lk(m_mutex);
-    const size_t n = std::min(maxBytes, m_count);
-    if (n == 0)
-        return 0;
-
-    size_t first = std::min(n, m_buf.size() - m_r);
-    memcpy(out, m_buf.data() + m_r, first);
-    if (n > first)
-        memcpy(out + first, m_buf.data(), n - first);
-    m_r = (m_r + n) % m_buf.size();
-    m_count -= n;
-    return n;
+        const size_t count = std::min(span.bytes, static_cast<size_t>(end - span.offset));
+        const size_t first = std::min(count, m_buf.size() - m_read);
+        auto *dest = out + (span.offset - offset);
+        std::memcpy(dest, m_buf.data() + m_read, first);
+        std::memcpy(dest + first, m_buf.data(), count - first);
+        consume(count);
+    }
 }
 
 size_t AudioRing::readable() const
 {
-    std::lock_guard<std::mutex> lk(m_mutex);
+    const std::lock_guard lock(m_mutex);
     return m_count;
 }
 
-size_t AudioRing::writable() const
+void AudioRing::reset(uint64_t generation)
 {
-    std::lock_guard<std::mutex> lk(m_mutex);
-    return m_buf.size() - m_count;
-}
-
-void AudioRing::clear()
-{
-    std::lock_guard<std::mutex> lk(m_mutex);
-    m_r = m_w = m_count = 0;
+    const std::lock_guard lock(m_mutex);
+    m_generation = generation;
+    m_spans.clear();
+    m_read = m_write = m_count = 0;
 }

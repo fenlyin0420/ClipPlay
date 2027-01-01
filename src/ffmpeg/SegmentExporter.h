@@ -7,7 +7,7 @@
 #include <utility>
 #include "Segment.h"
 
-// 无损片段导出器：调用 ffmpeg.exe 以流复制（-c copy）方式导出片段，
+// 无损片段导出器：调用 FFmpeg 以流复制（-c copy）方式导出片段，
 // 不重新编码。支持一次导出多个片段，可选合并为单个文件（concat 流复制）。
 // 导出在后台线程执行，通过信号回报进度。
 class SegmentExporter : public QObject

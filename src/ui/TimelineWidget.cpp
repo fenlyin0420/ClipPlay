@@ -3,33 +3,23 @@
 #include <QPainterPath>
 #include <QMouseEvent>
 #include <QApplication>
+#include <QFontDatabase>
 #include <algorithm>
 #include <cmath>
 
 namespace {
-constexpr int kRulerHeight = 26;
+constexpr int kRulerHeight = 22;
 constexpr int kEdgeZone = 7;
-constexpr int kInset = 7;
+constexpr int kInset = 5;
 constexpr double kMinimumSegmentSeconds = 0.1;
-
-const QColor kRulerBg("#192131");
-const QColor kTrackBg("#111827");
-const QColor kTickText("#a6b5cd");
-const QColor kPlayedOverlay("#1d2b41");
-const QColor kSegFill("#234342");
-const QColor kSegBorder("#65b4a5");
-const QColor kSelFill("#315d5c");
-const QColor kSelBorder("#a0efdc");
-const QColor kPendFill(212, 160, 95, 53);
-const QColor kPendBorder("#e9b981");
-const QColor kPlayhead("#a9c9ff");
 } // namespace
 
 TimelineWidget::TimelineWidget(QWidget *parent)
     : QWidget(parent)
 {
-    setFixedHeight(76);
+    setFixedHeight(64);
     setMouseTracking(true);
+    setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 }
 
 void TimelineWidget::setDuration(double seconds)
@@ -78,7 +68,7 @@ QRect TimelineWidget::rulerRect() const
 
 QRect TimelineWidget::trackRect() const
 {
-    return QRect(kInset, kRulerHeight + 4, width() - 2 * kInset, height() - kRulerHeight - 8);
+    return QRect(kInset, kRulerHeight + 3, width() - 2 * kInset, height() - kRulerHeight - 6);
 }
 
 int TimelineWidget::secondsToPos(double seconds) const
@@ -178,30 +168,28 @@ void TimelineWidget::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
+    const QPalette colors = palette();
     const QRect track = trackRect();
     const QRect ru = rulerRect();
 
     p.setPen(Qt::NoPen);
-    p.setBrush(kTrackBg);
-    p.drawRoundedRect(track, 6, 6);
+    p.setBrush(colors.base());
+    p.drawRoundedRect(track, 3, 3);
     if (m_duration > 0) {
         QPainterPath clip;
-        clip.addRoundedRect(track, 6, 6);
+        clip.addRoundedRect(track, 3, 3);
         p.save();
         p.setClipPath(clip);
         const int px = secondsToPos(m_position);
         p.fillRect(QRect(track.left(), track.top(), px - track.left(), track.height()),
-                   kPlayedOverlay);
+                   colors.button());
         p.restore();
     }
 
-    p.setBrush(kRulerBg);
-    p.drawRoundedRect(ru, 5, 5);
+    p.setBrush(colors.dark());
+    p.drawRoundedRect(ru, 3, 3);
 
     if (m_duration > 0) {
-        QFont f = p.font();
-        f.setFamily("Consolas");
-        p.setFont(f);
         const int labelWidth = p.fontMetrics().horizontalAdvance(formatTime(m_duration)) + 12;
         const double minStep = m_duration * labelWidth / std::max(1, ru.width());
         const double magnitude = std::pow(10.0, std::floor(std::log10(std::max(0.001, minStep))));
@@ -211,21 +199,18 @@ void TimelineWidget::paintEvent(QPaintEvent *)
         p.setClipRect(ru);
         for (double t = 0; t <= m_duration; t += step) {
             const int x = secondsToPos(t);
-            p.setPen(QColor("#60708c"));
+            p.setPen(colors.shadow().color());
             p.drawLine(x, ru.bottom() - 6, x, ru.bottom());
-            p.setPen(kTickText);
+            p.setPen(colors.placeholderText().color());
             p.drawText(QRect(x + 5, 0, labelWidth, ru.height() - 6), Qt::AlignLeft | Qt::AlignVCenter,
                        formatTime(t));
         }
-        p.setPen(QColor("#3b4b65"));
+        p.setPen(colors.mid().color());
         for (double t = 0; t <= m_duration; t += step / 5.0) {
             const int x = secondsToPos(t);
             p.drawLine(x, ru.bottom() - 3, x, ru.bottom());
         }
         p.restore();
-    } else {
-        p.setPen(kTickText);
-        p.drawText(track, Qt::AlignCenter, tr("打开视频后可在这里定位和剪辑"));
     }
 
     const auto drawSegment = [&](int i) {
@@ -233,11 +218,11 @@ void TimelineWidget::paintEvent(QPaintEvent *)
         if (!r.isValid())
             return;
         const bool sel = (i == m_selected);
-        p.setBrush(sel ? kSelFill : kSegFill);
-        p.setPen(QPen(sel ? kSelBorder : kSegBorder, sel ? 2 : 1));
-        p.drawRoundedRect(r, 5, 5);
+        p.setBrush(sel ? colors.midlight() : colors.button());
+        p.setPen(QPen(sel ? colors.highlight() : colors.shadow(), sel ? 2 : 1));
+        p.drawRoundedRect(r, 3, 3);
         if (r.width() >= 22) {
-            p.setPen(sel ? kSelBorder : QColor("#ddf5ee"));
+            p.setPen(colors.windowText().color());
             const QString label = r.width() >= 108
                 ? tr("%1  ·  %2").arg(i + 1).arg(formatTime(m_segments[i].duration()))
                 : QString::number(i + 1);
@@ -255,12 +240,14 @@ void TimelineWidget::paintEvent(QPaintEvent *)
         const int xi = secondsToPos(m_pendingIn);
         const int xo = (m_pendingOut >= 0) ? secondsToPos(m_pendingOut) : track.right();
         QRect region(xi, track.top() + 2, std::max(2, xo - xi), track.height() - 4);
-        p.setBrush(kPendFill);
-        p.setPen(QPen(kPendBorder, 1, Qt::DashLine));
+        QColor pendingFill = colors.highlight().color();
+        pendingFill.setAlpha(36);
+        p.setBrush(pendingFill);
+        p.setPen(QPen(colors.placeholderText(), 1, Qt::DashLine));
         p.drawRoundedRect(region, 2, 2);
         // 手柄
         p.setPen(Qt::NoPen);
-        p.setBrush(kPendBorder);
+        p.setBrush(colors.placeholderText());
         p.drawRoundedRect(QRect(xi - 3, track.top(), 6, track.height()), 2, 2);
         if (m_pendingOut >= 0)
             p.drawRoundedRect(QRect(xo - 3, track.top(), 6, track.height()), 2, 2);
@@ -270,13 +257,13 @@ void TimelineWidget::paintEvent(QPaintEvent *)
     if (m_duration > 0) {
         const int x = secondsToPos(m_position);
         if (m_hoverX >= 0 && m_mode == Mode::None) {
-            p.setPen(QPen(QColor("#8499b9"), 1, Qt::DashLine));
+            p.setPen(QPen(colors.placeholderText(), 1, Qt::DashLine));
             p.drawLine(m_hoverX, 0, m_hoverX, track.bottom());
         }
-        p.setPen(QPen(kPlayhead, 2));
+        p.setPen(QPen(colors.windowText(), 2));
         p.drawLine(x, ru.bottom() - 3, x, track.bottom());
         p.setPen(Qt::NoPen);
-        p.setBrush(kPlayhead);
+        p.setBrush(colors.windowText());
         QPolygon tri;
         tri << QPoint(x - 5, ru.bottom() - 5) << QPoint(x + 5, ru.bottom() - 5)
             << QPoint(x, ru.bottom() + 2);

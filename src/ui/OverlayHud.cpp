@@ -3,6 +3,7 @@
 
 #include <QApplication>
 #include <QActionGroup>
+#include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QLabel>
@@ -19,16 +20,13 @@ namespace {
 using PlayerStyle::Icon;
 constexpr int kScrubInset = 7;
 
-QToolButton *transportButton(QWidget *parent, Icon icon, const QString &label,
-                             const QString &tooltip = {}, bool primary = false)
+QToolButton *transportButton(QWidget *parent, Icon icon, bool primary = false)
 {
     auto *button = new QToolButton(parent);
     button->setProperty(primary ? "primary" : "flatControl", true);
-    button->setFixedSize(primary ? 45 : 32, 33);
-    button->setIconSize(QSize(20, 20));
+    button->setFixedSize(primary ? 38 : 28, 29);
+    button->setIconSize(QSize(18, 18));
     button->setIcon(PlayerStyle::icon(icon, primary));
-    button->setAccessibleName(label);
-    button->setToolTip(tooltip.isEmpty() ? label : tooltip);
     button->setCursor(Qt::PointingHandCursor);
     button->setFocusPolicy(Qt::TabFocus);
     return button;
@@ -45,10 +43,9 @@ HudScrub::HudScrub(QWidget *parent)
     : QSlider(Qt::Horizontal, parent)
 {
     setRange(0, 1000000);
-    setFixedHeight(23);
+    setFixedHeight(20);
     setMouseTracking(true);
     setCursor(Qt::PointingHandCursor);
-    setAccessibleName(tr("播放进度"));
     setProperty("flatControl", true);
     connect(this, &QSlider::valueChanged, this, [this](int value) {
         if (m_duration > 0)
@@ -103,34 +100,30 @@ void HudScrub::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
+    const QPalette colors = palette();
     const QRectF track(kScrubInset, height() / 2.0 - 2, width() - 2 * kScrubInset, 4);
-    if (hasFocus()) {
-        p.setPen(QColor("#a9c9ff"));
-        p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(rect().adjusted(1, 1, -2, -2), 5, 5);
-    }
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor("#414f68"));
+    p.setBrush(colors.shadow());
     p.drawRoundedRect(track, 2, 2);
     if (!isEnabled())
         return;
 
     const int playhead = positionAt(m_duration * value() / maximum());
-    p.setBrush(QColor("#a9c9ff"));
+    p.setBrush(colors.highlight());
     p.drawRoundedRect(QRectF(track.left(), track.top(), playhead - track.left(), 4), 2, 2);
-    p.setBrush(QColor("#7ddac6"));
+    p.setBrush(colors.placeholderText());
     for (const Segment &seg : m_segments) {
         const int start = positionAt(seg.start);
         p.drawRoundedRect(QRectF(start, track.top() - 5,
                                  std::max(2, positionAt(seg.end) - start), 2), 1, 1);
     }
     if (m_hoverX >= 0) {
-        p.setPen(QColor("#dce8fa"));
+        p.setPen(colors.windowText().color());
         p.drawLine(QPoint(m_hoverX, 5), QPoint(m_hoverX, height() - 5));
         p.setPen(Qt::NoPen);
     }
-    p.setBrush(QColor("#e8f1ff"));
-    p.drawEllipse(QPointF(playhead, track.center().y()), 5, 5);
+    p.setBrush(colors.windowText());
+    p.drawEllipse(QPointF(playhead, track.center().y()), 4.5, 4.5);
 }
 
 void HudScrub::mousePressEvent(QMouseEvent *event)
@@ -181,41 +174,39 @@ OverlayHud::OverlayHud(QWidget *parent)
     setObjectName("playbackHud");
     setAttribute(Qt::WA_StyledBackground);
     auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(12, 2, 12, 8);
-    layout->setSpacing(2);
+    layout->setContentsMargins(8, 1, 8, 5);
+    layout->setSpacing(1);
 
     m_scrub = new HudScrub(this);
     layout->addWidget(m_scrub);
     auto *controls = new QHBoxLayout;
-    controls->setSpacing(4);
+    controls->setSpacing(3);
     layout->addLayout(controls);
 
-    m_playBtn = transportButton(this, Icon::Play, tr("播放"), tr("播放 / 暂停（空格）"), true);
-    m_stopBtn = transportButton(this, Icon::Stop, tr("停止并回到开头"));
-    m_prevBtn = transportButton(this, Icon::PreviousFrame, tr("上一帧"), tr("上一帧（,）"));
-    m_nextBtn = transportButton(this, Icon::NextFrame, tr("下一帧"), tr("下一帧（.）"));
+    m_playBtn = transportButton(this, Icon::Play, true);
+    m_stopBtn = transportButton(this, Icon::Stop);
+    m_prevBtn = transportButton(this, Icon::PreviousFrame);
+    m_nextBtn = transportButton(this, Icon::NextFrame);
     m_timeLabel = new QLabel(this);
     m_timeLabel->setObjectName("timeReadout");
+    m_timeLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_timeLabel->setTextInteractionFlags(Qt::NoTextInteraction);
 
     m_rateBtn = new QToolButton(this);
-    m_rateBtn->setToolTip(tr("选择播放倍速"));
-    m_rateBtn->setAccessibleName(tr("播放倍速"));
     m_rateBtn->setCursor(Qt::PointingHandCursor);
     m_rateBtn->setFocusPolicy(Qt::TabFocus);
-    m_rateBtn->setMinimumWidth(52);
+    m_rateBtn->setMinimumWidth(46);
     m_rateBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    m_speakerBtn = transportButton(this, Icon::Volume, tr("静音"), tr("静音（M）"));
+    m_speakerBtn = transportButton(this, Icon::Volume);
     m_speakerBtn->setCheckable(true);
     m_volumeSlider = new QSlider(Qt::Horizontal, this);
     m_volumeSlider->setRange(0, 100);
     m_volumeSlider->setSingleStep(5);
     m_volumeSlider->setMinimumWidth(44);
-    m_volumeSlider->setMaximumWidth(92);
-    m_volumeSlider->setAccessibleName(tr("音量"));
-    m_loopBtn = transportButton(this, Icon::Loop, tr("循环播放"));
+    m_volumeSlider->setMaximumWidth(82);
+    m_loopBtn = transportButton(this, Icon::Loop);
     m_loopBtn->setCheckable(true);
-    m_fullscreenBtn = transportButton(this, Icon::Fullscreen, tr("全屏"), tr("全屏（F）"));
+    m_fullscreenBtn = transportButton(this, Icon::Fullscreen);
 
     controls->addWidget(m_playBtn);
     controls->addWidget(m_stopBtn);
@@ -262,8 +253,27 @@ OverlayHud::OverlayHud(QWidget *parent)
         control->installEventFilter(this);
     }
     setPosition(0);
-    setPlaying(false);
-    setRate(1.0);
+    retranslateUi();
+}
+
+void OverlayHud::retranslateUi()
+{
+    const auto labelButton = [](QToolButton *button, const QString &label, const QString &tooltip = {}) {
+        button->setAccessibleName(label);
+        button->setToolTip(tooltip.isEmpty() ? label : tooltip);
+    };
+    labelButton(m_stopBtn, tr("停止并回到开头"));
+    labelButton(m_prevBtn, tr("上一帧"), tr("上一帧（,）"));
+    labelButton(m_nextBtn, tr("下一帧"), tr("下一帧（.）"));
+    labelButton(m_loopBtn, tr("循环播放"));
+    labelButton(m_rateBtn, tr("播放倍速"), tr("选择播放倍速"));
+    m_scrub->setAccessibleName(tr("播放进度"));
+    m_volumeSlider->setAccessibleName(tr("音量"));
+    setPlaying(m_playing);
+    setVolume(m_volumeSlider->value());
+    setMuted(m_speakerBtn->isChecked());
+    setRate(m_rate);
+    updateFullscreenLabel();
 }
 
 void OverlayHud::setMediaAvailable(bool available)
@@ -274,6 +284,7 @@ void OverlayHud::setMediaAvailable(bool available)
 
 void OverlayHud::setPlaying(bool playing)
 {
+    m_playing = playing;
     m_playBtn->setIcon(PlayerStyle::icon(playing ? Icon::Pause : Icon::Play, true));
     m_playBtn->setAccessibleName(playing ? tr("暂停") : tr("播放"));
     m_playBtn->setToolTip(playing ? tr("暂停（空格）") : tr("播放（空格）"));
@@ -367,10 +378,15 @@ void OverlayHud::setFullscreen(bool fullscreen)
 {
     m_fullscreen = fullscreen;
     m_fullscreenBtn->setIcon(PlayerStyle::icon(fullscreen ? Icon::ExitFullscreen : Icon::Fullscreen));
-    m_fullscreenBtn->setAccessibleName(fullscreen ? tr("退出全屏") : tr("全屏"));
-    m_fullscreenBtn->setToolTip(fullscreen ? tr("退出全屏（Esc）") : tr("全屏（F）"));
+    updateFullscreenLabel();
     m_hideTimer->stop();
     activity();
+}
+
+void OverlayHud::updateFullscreenLabel()
+{
+    m_fullscreenBtn->setAccessibleName(m_fullscreen ? tr("退出全屏") : tr("全屏"));
+    m_fullscreenBtn->setToolTip(m_fullscreen ? tr("退出全屏（Esc）") : tr("全屏（F）"));
 }
 
 void OverlayHud::activity()

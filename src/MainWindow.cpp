@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "UiLanguage.h"
 #include "ui/PlayerStyle.h"
 #include "ui/VideoWidget.h"
 #include "ui/TimelineWidget.h"
@@ -7,6 +8,8 @@
 #include "ffmpeg/FfmpegPath.h"
 
 #include <QAction>
+#include <QActionGroup>
+#include <QApplication>
 #include <QMenu>
 #include <QMenuBar>
 #include <QStatusBar>
@@ -33,7 +36,10 @@
 #include <QDropEvent>
 #include <QMimeData>
 #include <QKeyEvent>
+#include <QWheelEvent>
 #include <QFileInfo>
+#include <QFileOpenEvent>
+#include <QFontDatabase>
 #include <QUrl>
 #include <QEvent>
 #include <QElapsedTimer>
@@ -47,57 +53,51 @@ namespace {
 // 0.1x 时，解复用先读到的 2 秒音频最多会展开成 20 秒 PCM。
 constexpr size_t kAudioBufferBytes = TimeStretch::kSampleRate * TimeStretch::kChannels *
                                      sizeof(int16_t) * 20;
+constexpr int kWorkspaceSide = 9;
+constexpr int kWorkspaceTop = 6;
+constexpr int kWorkspaceBottom = 5;
+constexpr int kDockGap = 5;
 
 } // namespace
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent), m_ring(kAudioBufferBytes)
+MainWindow::MainWindow(UiLanguage &language, QWidget *parent)
+    : PlaybackWindow(parent), m_language(language), m_ring(kAudioBufferBytes)
 {
     using PlayerStyle::Icon;
-    setWindowTitle(tr("Qt 视频播放器"));
+    setWindowTitle(QApplication::applicationDisplayName());
     setAcceptDrops(true);
     resize(1240, 790);
 
     auto *central = new QWidget(this);
     auto *root = new QVBoxLayout(central);
-    root->setContentsMargins(14, 8, 8, 6);
-    root->setSpacing(10);
+    root->setContentsMargins(kWorkspaceSide, kWorkspaceTop, kDockGap, kWorkspaceBottom);
+    root->setSpacing(6);
 
     m_header = new QWidget(central);
     auto *header = new QHBoxLayout(m_header);
     header->setContentsMargins(0, 0, 0, 0);
-    header->setSpacing(8);
-    auto *mediaText = new QVBoxLayout;
-    mediaText->setSpacing(3);
-    m_mediaTitle = new QLabel(m_header);
+    header->setSpacing(5);
+    auto *mediaInfo = new QWidget(m_header);
+    auto *mediaText = new QVBoxLayout(mediaInfo);
+    mediaText->setContentsMargins(0, 0, 0, 0);
+    mediaText->setSpacing(1);
+    m_mediaTitle = new QLabel(mediaInfo);
+    m_mediaTitle->setObjectName("mediaTitle");
     m_mediaTitle->setTextFormat(Qt::PlainText);
     m_mediaTitle->setProperty("heading", true);
     m_mediaTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    m_mediaTitle->installEventFilter(this);
-    m_mediaDetails = new QLabel(m_header);
+    m_mediaDetails = new QLabel(mediaInfo);
+    m_mediaDetails->setObjectName("mediaDetails");
     m_mediaDetails->setProperty("muted", true);
     m_mediaDetails->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     mediaText->addWidget(m_mediaTitle);
     mediaText->addWidget(m_mediaDetails);
-    header->addLayout(mediaText, 1);
+    header->addWidget(mediaInfo, 1);
 
-    auto *openButton = new QPushButton(tr("打开文件"), m_header);
-    openButton->setIcon(PlayerStyle::icon(Icon::Open));
-    openButton->setToolTip(tr("打开视频（Ctrl+O）"));
-    openButton->setCursor(Qt::PointingHandCursor);
-    header->addWidget(openButton);
-    auto *recentButton = new QToolButton(m_header);
-    recentButton->setText(tr("最近"));
-    recentButton->setAccessibleName(tr("最近打开"));
-    recentButton->setToolTip(tr("最近打开的视频"));
-    recentButton->setPopupMode(QToolButton::InstantPopup);
-    recentButton->setCursor(Qt::PointingHandCursor);
-    m_recentButtonMenu = new QMenu(recentButton);
-    recentButton->setMenu(m_recentButtonMenu);
-    header->addWidget(recentButton);
-    auto *panelToggle = new QToolButton(m_header);
-    panelToggle->setCursor(Qt::PointingHandCursor);
-    header->addWidget(panelToggle);
+    m_panelToggle = new QToolButton(m_header);
+    m_panelToggle->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_panelToggle->setCursor(Qt::PointingHandCursor);
+    header->addWidget(m_panelToggle);
     root->addWidget(m_header);
 
     auto *viewer = new QFrame(central);
@@ -107,7 +107,6 @@ MainWindow::MainWindow(QWidget *parent)
     m_viewerLayout->setSpacing(0);
     m_video = new VideoWidget(viewer);
     m_viewerLayout->addWidget(m_video, 1);
-    m_video->installEventFilter(this);
     m_hud = new OverlayHud(viewer);
     m_viewerLayout->addWidget(m_hud);
     root->addWidget(viewer, 1);
@@ -116,115 +115,220 @@ MainWindow::MainWindow(QWidget *parent)
     timelinePanel->setObjectName("timelinePanel");
     m_timelinePanel = timelinePanel;
     auto *timelineLayout = new QVBoxLayout(timelinePanel);
-    timelineLayout->setContentsMargins(12, 8, 12, 8);
-    timelineLayout->setSpacing(4);
-    auto *timelineTitle = new QHBoxLayout;
-    auto *timelineHeading = new QLabel(tr("时间线"), timelinePanel);
-    timelineHeading->setProperty("heading", true);
-    timelineTitle->addWidget(timelineHeading);
-    timelineTitle->addStretch();
-    auto *timelineHelp = new QLabel(tr("拖动空白处定位 · 拖动片段边缘微调"), timelinePanel);
-    timelineHelp->setProperty("muted", true);
-    timelineTitle->addWidget(timelineHelp);
-    timelineLayout->addLayout(timelineTitle);
+    timelineLayout->setContentsMargins(8, 5, 8, 5);
+    timelineLayout->setSpacing(2);
     m_timeline = new TimelineWidget(timelinePanel);
-    m_timeline->setAccessibleName(tr("剪辑时间线"));
+    m_timeline->setFocusPolicy(Qt::StrongFocus);
     timelineLayout->addWidget(m_timeline);
     root->addWidget(timelinePanel);
     setCentralWidget(central);
 
-    m_segDock = new QDockWidget(tr("片段"), this);
+    m_segDock = new QDockWidget(this);
     m_segDock->setObjectName("segmentsDock");
     m_segDock->setAllowedAreas(Qt::RightDockWidgetArea);
     m_segDock->setFeatures(QDockWidget::NoDockWidgetFeatures);
     m_segDock->setTitleBarWidget(new QWidget(m_segDock));
     auto *dockContents = new QWidget(m_segDock);
     auto *dockLayout = new QVBoxLayout(dockContents);
-    dockLayout->setContentsMargins(0, 8, 14, 6);
+    dockLayout->setContentsMargins(0, kWorkspaceTop, kWorkspaceSide, kWorkspaceBottom);
     auto *panel = new QWidget(dockContents);
     panel->setObjectName("segmentPanel");
     panel->setAttribute(Qt::WA_StyledBackground);
     auto *pv = new QVBoxLayout(panel);
-    pv->setContentsMargins(13, 12, 13, 12);
-    pv->setSpacing(9);
+    pv->setContentsMargins(8, 7, 8, 7);
+    pv->setSpacing(6);
     dockLayout->addWidget(panel);
 
     auto *panelHeading = new QHBoxLayout;
-    auto *panelTitle = new QLabel(tr("片段"), panel);
-    panelTitle->setProperty("heading", true);
+    m_panelTitle = new QLabel(panel);
+    m_panelTitle->setProperty("heading", true);
     m_segmentCount = new QLabel(panel);
     m_segmentCount->setProperty("muted", true);
-    panelHeading->addWidget(panelTitle);
+    panelHeading->addWidget(m_panelTitle);
     panelHeading->addStretch();
     panelHeading->addWidget(m_segmentCount);
     pv->addLayout(panelHeading);
 
+    const auto panelButton = [panel](Icon glyph, bool primary = false) {
+        auto *button = new QPushButton(panel);
+        button->setIcon(PlayerStyle::icon(glyph, primary));
+        button->setIconSize(QSize(19, 19));
+        button->setFixedSize(34, 29);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setProperty("iconOnly", true);
+        button->setProperty("primary", primary);
+        return button;
+    };
     auto *markRow = new QHBoxLayout;
-    markRow->setSpacing(6);
-    m_markInBtn = new QPushButton(tr("设入点  ["), panel);
-    m_markInBtn->setToolTip(tr("将当前时间设为片段入点"));
-    m_markOutBtn = new QPushButton(tr("设出点  ]"), panel);
-    m_markOutBtn->setToolTip(tr("设出点并自动添加片段"));
-    m_clearMarksBtn = new QPushButton(tr("清除"), panel);
-    m_clearMarksBtn->setToolTip(tr("清除当前入点和出点标记"));
-    markRow->addWidget(m_markInBtn, 1);
-    markRow->addWidget(m_markOutBtn, 1);
+    markRow->setSpacing(4);
+    m_markInBtn = panelButton(Icon::MarkIn);
+    m_markOutBtn = panelButton(Icon::MarkOut);
+    m_clearMarksBtn = panelButton(Icon::ClearMarks);
+    markRow->addWidget(m_markInBtn);
+    markRow->addWidget(m_markOutBtn);
     markRow->addWidget(m_clearMarksBtn);
+    markRow->addStretch();
     pv->addLayout(markRow);
 
     m_markLabel = new QLabel(panel);
     m_markLabel->setObjectName("markReadout");
+    m_markLabel->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_markLabel->setProperty("muted", true);
     m_markLabel->setWordWrap(true);
     pv->addWidget(m_markLabel);
 
     m_segmentPages = new QStackedWidget(panel);
-    m_segmentPages->setMinimumHeight(110);
-    m_emptySegments = new QLabel(m_segmentPages);
-    m_emptySegments->setWordWrap(true);
-    m_emptySegments->setAlignment(Qt::AlignCenter);
-    m_emptySegments->setMargin(12);
-    m_emptySegments->setProperty("muted", true);
+    m_segmentPages->setMinimumHeight(88);
+    m_emptySegments = new QWidget(m_segmentPages);
+    m_emptySegments->setAttribute(Qt::WA_StyledBackground);
     m_emptySegments->setObjectName("emptySegments");
     m_segmentPages->addWidget(m_emptySegments);
 
     m_segTable = new QTableWidget(0, 4, m_segmentPages);
-    m_segTable->setAccessibleName(tr("片段列表"));
-    m_segTable->setHorizontalHeaderLabels({tr("#"), tr("入点"), tr("出点"), tr("时长")});
+    m_segTable->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     m_segTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_segTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     m_segTable->verticalHeader()->hide();
-    m_segTable->verticalHeader()->setDefaultSectionSize(33);
+    m_segTable->verticalHeader()->setDefaultSectionSize(27);
     m_segTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_segTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_segTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_segTable->setAlternatingRowColors(true);
     m_segTable->setShowGrid(false);
     m_segTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_segTable->setToolTip(tr("双击或按 Enter 定位。按住 Ctrl 点击可多选。"));
+    m_segTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_locateAction = new QAction(m_segTable);
+    m_deleteAction = new QAction(m_segTable);
+    m_segTable->addActions({m_locateAction, m_deleteAction});
+    connect(m_segTable, &QWidget::customContextMenuRequested, this, [this](const QPoint &point) {
+        const auto index = m_segTable->indexAt(point);
+        if (!index.isValid())
+            return;
+        auto *selection = m_segTable->selectionModel();
+        if (!selection->isSelected(index))
+            m_segTable->selectRow(index.row());
+        else
+            selection->setCurrentIndex(index, QItemSelectionModel::NoUpdate);
+        QMenu menu(m_segTable);
+        menu.addActions({m_locateAction, m_deleteAction});
+        menu.exec(m_segTable->viewport()->mapToGlobal(point));
+    });
     m_segmentPages->addWidget(m_segTable);
     pv->addWidget(m_segmentPages, 1);
 
-    auto *segBtns = new QHBoxLayout;
-    segBtns->setSpacing(6);
-    m_locateBtn = new QPushButton(tr("定位"), panel);
-    m_deleteBtn = new QPushButton(tr("删除"), panel);
-    segBtns->addWidget(m_locateBtn, 1);
-    segBtns->addWidget(m_deleteBtn, 1);
-    pv->addLayout(segBtns);
-    m_exportSelBtn = new QPushButton(tr("导出所选片段"), panel);
-    m_exportAllBtn = new QPushButton(tr("导出全部片段"), panel);
-    m_exportAllBtn->setIcon(PlayerStyle::icon(Icon::Download, true));
-    m_exportAllBtn->setProperty("primary", true);
-    pv->addWidget(m_exportAllBtn);
-    pv->addWidget(m_exportSelBtn);
-
-    for (auto *button : panel->findChildren<QPushButton *>())
-        button->setCursor(Qt::PointingHandCursor);
-    m_segDock->setMinimumWidth(320);
+    m_exportSelBtn = panelButton(Icon::DownloadSelection);
+    m_exportAllBtn = panelButton(Icon::Download, true);
+    auto *exportRow = new QHBoxLayout;
+    exportRow->setSpacing(4);
+    exportRow->addStretch();
+    exportRow->addWidget(m_exportSelBtn);
+    exportRow->addWidget(m_exportAllBtn);
+    pv->addLayout(exportRow);
+    m_segDock->setMinimumWidth(288);
     m_segDock->setWidget(dockContents);
     addDockWidget(Qt::RightDockWidgetArea, m_segDock);
-    resizeDocks({m_segDock}, {334}, Qt::Horizontal);
+    resizeDocks({m_segDock}, {306}, Qt::Horizontal);
+
+    statusBar()->setSizeGripEnabled(false);
+    m_progress = new QProgressBar(this);
+    m_progress->setFixedWidth(170);
+    m_progress->hide();
+    statusBar()->addPermanentWidget(m_progress);
+
+    connect(&m_decoder, &DecoderThread::playbackEnded, this, &MainWindow::onPlaybackEnded);
+    connect(&m_decoder, &DecoderThread::mediaError, this, &MainWindow::onMediaError);
+    connect(m_video, &VideoWidget::openRequested, this, &MainWindow::onOpen);
+    connect(m_video, &VideoWidget::clicked, this, [this] {
+        m_videoClickWasPlaying = !m_decoder.pausedState();
+        onPlayPause();
+    });
+    connect(m_video, &VideoWidget::doubleClicked, this, [this](bool restorePlayback) {
+        if (restorePlayback) {
+            if (m_videoClickWasPlaying)
+                doPlay();
+            else
+                doPause();
+        }
+        onToggleFullscreen();
+    });
+
+    connect(m_hud, &OverlayHud::playPauseClicked, this, &MainWindow::onPlayPause);
+    connect(m_hud, &OverlayHud::stopClicked, this, &MainWindow::onStop);
+    connect(m_hud, &OverlayHud::frameStepRequested, this, &MainWindow::onFrameStep);
+    connect(m_hud, &OverlayHud::seekRequested, this, &MainWindow::onSeek);
+    connect(m_hud, &OverlayHud::muteToggled, this, &MainWindow::onMuteToggled);
+    connect(m_hud, &OverlayHud::volumeChanged, this, &MainWindow::onVolumeChanged);
+    connect(m_hud, &OverlayHud::rateChanged, this, &MainWindow::onRateChanged);
+    connect(m_hud, &OverlayHud::loopToggled, this, &MainWindow::setLoop);
+    connect(m_hud, &OverlayHud::fullscreenClicked, this, &MainWindow::onToggleFullscreen);
+
+    connect(m_markInBtn, &QPushButton::clicked, this, &MainWindow::onMarkIn);
+    connect(m_markOutBtn, &QPushButton::clicked, this, &MainWindow::onMarkOut);
+    connect(m_clearMarksBtn, &QPushButton::clicked, this, &MainWindow::onClearMarks);
+    connect(m_locateAction, &QAction::triggered, this, &MainWindow::onSegmentLocate);
+    connect(m_deleteAction, &QAction::triggered, this, &MainWindow::onSegmentDelete);
+    connect(m_exportSelBtn, &QPushButton::clicked, this, [this] { onExport(true); });
+    connect(m_exportAllBtn, &QPushButton::clicked, this, [this] { onExport(false); });
+    connect(m_segTable, &QTableWidget::itemSelectionChanged, this, &MainWindow::updateSegmentActions);
+    connect(m_segTable, &QTableWidget::currentCellChanged, this, &MainWindow::updateSegmentActions);
+    connect(m_segTable, &QTableWidget::cellDoubleClicked, this, &MainWindow::onSegmentDoubleClicked);
+
+    connect(m_timeline, &TimelineWidget::scrubMoved, this, &MainWindow::onTimelineScrub);
+    connect(m_timeline, &TimelineWidget::segmentGeometryChanged, this, &MainWindow::onTimelineSegmentChanged);
+    connect(m_timeline, &TimelineWidget::segmentSelected, this, &MainWindow::onTimelineSegmentSelected);
+    connect(m_timeline, &TimelineWidget::pendingGeometryChanged, this, &MainWindow::onTimelinePendingChanged);
+    connect(m_timeline, &TimelineWidget::segmentDoubleClicked, this, &MainWindow::onTimelineSegmentDoubleClicked);
+
+    connect(&m_exporter, &SegmentExporter::progress, this, &MainWindow::onExportProgress);
+    connect(&m_exporter, &SegmentExporter::logLine, this, &MainWindow::onExportLog);
+    connect(&m_exporter, &SegmentExporter::finished, this, &MainWindow::onExportFinished);
+
+    m_tickTimer = new QTimer(this);
+    m_tickTimer->setInterval(16);
+    m_tickTimer->setTimerType(Qt::PreciseTimer);
+    connect(m_tickTimer, &QTimer::timeout, this, &MainWindow::onTick);
+
+    QSettings settings;
+    const int savedVolume = settings.value("audio/volume", m_volume).toInt();
+    if (savedVolume > 0)
+        m_volume = std::min(100, savedVolume);
+    m_loop = settings.value("playback/loop", false).toBool();
+    m_showSegments = settings.value("window/showSegments", true).toBool();
+    m_hud->setLoop(m_loop);
+    m_hud->setVolume(m_volume);
+    m_hud->setMuted(m_muted);
+    m_hud->setRate(m_rate);
+    if (const auto geometry = settings.value("window/geometry").toByteArray(); !geometry.isEmpty())
+        restoreGeometry(geometry);
+    if (isFullScreen())
+        setWindowState(windowState() & ~Qt::WindowFullScreen);
+    if (const auto state = settings.value("window/state").toByteArray(); !state.isEmpty())
+        restoreState(state);
+    retranslateUi();
+    setSegmentsVisible(m_showSegments);
+    updateUiForMedia();
+    connect(&m_language, &UiLanguage::changed, this, &MainWindow::retranslateUi);
+    qApp->installEventFilter(this);
+}
+
+
+void MainWindow::rebuildMenus()
+{
+    using PlayerStyle::Icon;
+    for (auto *action : m_mediaActions)
+        removeAction(action);
+    for (auto *action : m_openActions)
+        removeAction(action);
+    const auto oldActions = menuBar()->actions();
+    for (auto *action : oldActions) {
+        menuBar()->removeAction(action);
+        if (auto *menu = action->menu())
+            menu->deleteLater();
+    }
+    m_mediaActions.clear();
+    m_openActions.clear();
+    m_exportSelectedActions.clear();
+    m_exportAllActions.clear();
 
     QMenu *fileMenu = menuBar()->addMenu(tr("文件(&F)"));
     auto *openAction = fileMenu->addAction(tr("打开文件…"), QKeySequence::Open,
@@ -232,13 +336,7 @@ MainWindow::MainWindow(QWidget *parent)
     addAction(openAction);
     m_recentMenu = fileMenu->addMenu(tr("最近打开"));
     connect(m_recentMenu, &QMenu::aboutToShow, this, &MainWindow::rebuildRecentMenu);
-    connect(m_recentButtonMenu, &QMenu::aboutToShow, this, &MainWindow::rebuildRecentMenu);
-    connect(openAction, &QAction::changed, openButton, [openAction, openButton, recentButton] {
-        openButton->setEnabled(openAction->isEnabled());
-        recentButton->setEnabled(openAction->isEnabled());
-    });
     m_openActions = {openAction, m_recentMenu->menuAction()};
-    connect(openButton, &QPushButton::clicked, this, &MainWindow::onOpen);
     fileMenu->addSeparator();
     m_exportAllActions.append(fileMenu->addAction(tr("导出全部片段…"), QKeySequence("Ctrl+E"),
                                                    this, [this] { onExport(false); }));
@@ -257,6 +355,7 @@ MainWindow::MainWindow(QWidget *parent)
     playMenu->addSeparator();
     m_loopAction = playMenu->addAction(tr("循环播放"));
     m_loopAction->setCheckable(true);
+    m_loopAction->setChecked(m_loop);
     connect(m_loopAction, &QAction::toggled, this, &MainWindow::setLoop);
     m_fullscreenAction = playMenu->addAction(tr("全屏"), QKeySequence(Qt::Key_F), this,
                                              &MainWindow::onToggleFullscreen);
@@ -280,90 +379,85 @@ MainWindow::MainWindow(QWidget *parent)
     QMenu *viewMenu = menuBar()->addMenu(tr("视图(&V)"));
     m_segmentsAction = viewMenu->addAction(PlayerStyle::icon(Icon::Sidebar), tr("片段面板"));
     m_segmentsAction->setCheckable(true);
+    m_segmentsAction->setChecked(m_showSegments);
     m_segmentsAction->setToolTip(tr("显示或隐藏片段面板（Ctrl+B）"));
     m_segmentsAction->setShortcut(QKeySequence("Ctrl+B"));
-    panelToggle->setDefaultAction(m_segmentsAction);
-    panelToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_panelToggle->setDefaultAction(m_segmentsAction);
     connect(m_segmentsAction, &QAction::toggled, this, &MainWindow::setSegmentsVisible);
     addActions(m_mediaActions);
+
+    QMenu *themeMenu = viewMenu->addMenu(tr("主题"));
+    auto *themeGroup = new QActionGroup(themeMenu);
+    const auto savedTheme = PlayerStyle::savedTheme();
+    for (auto theme : {PlayerStyle::Theme::Dark, PlayerStyle::Theme::Light}) {
+        auto *action = themeMenu->addAction(theme == PlayerStyle::Theme::Dark ? tr("深色") : tr("浅色"));
+        action->setCheckable(true);
+        themeGroup->addAction(action);
+        action->setChecked(theme == savedTheme);
+        connect(action, &QAction::triggered, this, [theme] {
+            if (theme != PlayerStyle::savedTheme())
+                PlayerStyle::setTheme(*qApp, theme);
+        });
+    }
+
+    QMenu *languageMenu = viewMenu->addMenu(tr("语言"));
+    auto *languageGroup = new QActionGroup(languageMenu);
+    for (auto language : {UiLanguage::Language::Chinese, UiLanguage::Language::English}) {
+        auto *action = languageMenu->addAction(language == UiLanguage::Language::Chinese
+                                                   ? QStringLiteral("简体中文") : QStringLiteral("English"));
+        action->setCheckable(true);
+        languageGroup->addAction(action);
+        action->setChecked(language == m_language.current());
+        connect(action, &QAction::triggered, this, [this, language] {
+            QTimer::singleShot(0, this, [this, language] { m_language.setLanguage(language); });
+        });
+    }
 
     QMenu *helpMenu = menuBar()->addMenu(tr("帮助(&H)"));
     helpMenu->addAction(tr("键盘快捷键"), QKeySequence(Qt::Key_F1), this, &MainWindow::onShortcuts);
     helpMenu->addAction(tr("关于"), this, &MainWindow::onAbout);
-
-    m_statusInfo = new QLabel(this);
-    m_statusInfo->setProperty("muted", true);
-    m_statusInfo->setContentsMargins(10, 0, 0, 0);
-    statusBar()->addWidget(m_statusInfo, 1);
-    m_progress = new QProgressBar(this);
-    m_progress->setFixedWidth(170);
-    m_progress->hide();
-    statusBar()->addPermanentWidget(m_progress);
-
-    connect(&m_decoder, &DecoderThread::playbackEnded, this, &MainWindow::onPlaybackEnded);
-    connect(&m_decoder, &DecoderThread::mediaError, this, &MainWindow::onMediaError);
-    connect(m_video, &VideoWidget::openRequested, this, &MainWindow::onOpen);
-    connect(m_video, &VideoWidget::clicked, this, &MainWindow::onPlayPause);
-    connect(m_video, &VideoWidget::doubleClicked, this, &MainWindow::onToggleFullscreen);
-    connect(m_video, &VideoWidget::seekOffset, this, &MainWindow::onSeekOffset);
-
-    connect(m_hud, &OverlayHud::playPauseClicked, this, &MainWindow::onPlayPause);
-    connect(m_hud, &OverlayHud::stopClicked, this, &MainWindow::onStop);
-    connect(m_hud, &OverlayHud::frameStepRequested, this, &MainWindow::onFrameStep);
-    connect(m_hud, &OverlayHud::seekRequested, this, &MainWindow::onSeek);
-    connect(m_hud, &OverlayHud::muteToggled, this, &MainWindow::onMuteToggled);
-    connect(m_hud, &OverlayHud::volumeChanged, this, &MainWindow::onVolumeChanged);
-    connect(m_hud, &OverlayHud::rateChanged, this, &MainWindow::onRateChanged);
-    connect(m_hud, &OverlayHud::loopToggled, this, &MainWindow::setLoop);
-    connect(m_hud, &OverlayHud::fullscreenClicked, this, &MainWindow::onToggleFullscreen);
-
-    connect(m_markInBtn, &QPushButton::clicked, this, &MainWindow::onMarkIn);
-    connect(m_markOutBtn, &QPushButton::clicked, this, &MainWindow::onMarkOut);
-    connect(m_clearMarksBtn, &QPushButton::clicked, this, &MainWindow::onClearMarks);
-    connect(m_locateBtn, &QPushButton::clicked, this, &MainWindow::onSegmentLocate);
-    connect(m_deleteBtn, &QPushButton::clicked, this, &MainWindow::onSegmentDelete);
-    connect(m_exportSelBtn, &QPushButton::clicked, this, [this] { onExport(true); });
-    connect(m_exportAllBtn, &QPushButton::clicked, this, [this] { onExport(false); });
-    connect(m_segTable, &QTableWidget::itemSelectionChanged, this, &MainWindow::updateSegmentActions);
-    connect(m_segTable, &QTableWidget::currentCellChanged, this, &MainWindow::updateSegmentActions);
-    connect(m_segTable, &QTableWidget::cellDoubleClicked, this, &MainWindow::onSegmentDoubleClicked);
-    m_segTable->installEventFilter(this);
-
-    connect(m_timeline, &TimelineWidget::scrubMoved, this, &MainWindow::onTimelineScrub);
-    connect(m_timeline, &TimelineWidget::segmentGeometryChanged, this, &MainWindow::onTimelineSegmentChanged);
-    connect(m_timeline, &TimelineWidget::segmentSelected, this, &MainWindow::onTimelineSegmentSelected);
-    connect(m_timeline, &TimelineWidget::pendingGeometryChanged, this, &MainWindow::onTimelinePendingChanged);
-    connect(m_timeline, &TimelineWidget::segmentDoubleClicked, this, &MainWindow::onTimelineSegmentDoubleClicked);
-
-    connect(&m_exporter, &SegmentExporter::progress, this, &MainWindow::onExportProgress);
-    connect(&m_exporter, &SegmentExporter::logLine, this, &MainWindow::onExportLog);
-    connect(&m_exporter, &SegmentExporter::finished, this, &MainWindow::onExportFinished);
-
-    m_tickTimer = new QTimer(this);
-    m_tickTimer->setInterval(16);
-    connect(m_tickTimer, &QTimer::timeout, this, &MainWindow::onTick);
-
-    QSettings settings;
-    m_volume = std::clamp(settings.value("audio/volume", 80).toInt(), 0, 100);
-    m_muted = settings.value("audio/muted", false).toBool();
-    m_rate = std::clamp(settings.value("playback/rate", 1.0).toDouble(), 0.1, 16.0);
-    setLoop(settings.value("playback/loop", false).toBool());
-    m_hud->setVolume(m_volume);
-    m_hud->setMuted(m_muted);
-    m_hud->setRate(m_rate);
-    if (const auto geometry = settings.value("window/geometry").toByteArray(); !geometry.isEmpty())
-        restoreGeometry(geometry);
-    if (isFullScreen())
-        setWindowState(windowState() & ~Qt::WindowFullScreen);
-    if (const auto state = settings.value("window/state").toByteArray(); !state.isEmpty())
-        restoreState(state);
-    setSegmentsVisible(settings.value("window/showSegments", true).toBool());
-    updateUiForMedia();
 }
 
+void MainWindow::retranslateUi()
+{
+    rebuildMenus();
+    const auto translateButton = [](QPushButton *button, const QString &name, const QString &tooltip) {
+        button->setAccessibleName(name);
+        button->setToolTip(tooltip);
+    };
+    translateButton(m_markInBtn, tr("设入点"), tr("设入点（[）"));
+    translateButton(m_markOutBtn, tr("设出点"), tr("设出点并添加片段（]）"));
+    translateButton(m_clearMarksBtn, tr("清除标记"), tr("清除当前入点和出点标记"));
+    translateButton(m_exportSelBtn, tr("导出所选片段"), tr("导出所选片段"));
+    translateButton(m_exportAllBtn, tr("导出全部片段"), tr("导出全部片段（Ctrl+E）"));
+    m_panelToggle->setAccessibleName(tr("片段面板"));
+    m_timeline->setAccessibleName(tr("片段轨道"));
+    m_segTable->setAccessibleName(tr("片段列表"));
+    m_segTable->setHorizontalHeaderLabels({QStringLiteral("#"), tr("入点"), tr("出点"), tr("时长")});
+    m_segDock->setWindowTitle(tr("片段"));
+    m_panelTitle->setText(tr("片段"));
+    m_locateAction->setText(tr("定位"));
+    m_deleteAction->setText(tr("删除"));
+    m_segmentCount->setText(tr("%n 个片段", nullptr, m_segments.size()));
+    m_fullscreenAction->setText(m_isFullscreen ? tr("退出全屏") : tr("全屏"));
+    for (auto *action : m_mediaActions)
+        action->setEnabled(m_decoder.isOpen());
+
+    updateMediaLabels();
+    refreshMarkLabel();
+    updateSegmentActions();
+    setPlayingUi(m_decoder.isOpen() && !m_decoder.pausedState());
+    m_hud->retranslateUi();
+    m_video->retranslateUi();
+    if (m_exporter.isRunning())
+        statusBar()->showMessage(tr("正在导出…"));
+    else
+        statusBar()->clearMessage();
+}
 
 MainWindow::~MainWindow()
 {
+    qApp->removeEventFilter(this);
     m_tickTimer->stop();
     closeMedia();
 }
@@ -379,7 +473,6 @@ void MainWindow::doPlay()
         m_lastFrame = QImage();
         m_video->clearImage();
     }
-    m_sink.setPaused(false);
     m_decoder.setPaused(false);
     setPlayingUi(true);
 }
@@ -389,7 +482,6 @@ void MainWindow::doPause()
     if (!m_decoder.isOpen())
         return;
     m_decoder.setPaused(true);
-    m_sink.setPaused(true);
     setPlayingUi(false);
 }
 
@@ -448,7 +540,6 @@ void MainWindow::onRateChanged(double rate)
     m_rate = rate;
     m_decoder.setRate(rate);
     m_hud->setRate(rate);
-    QSettings().setValue("playback/rate", rate);
 }
 
 void MainWindow::onVolumeChanged(int value)
@@ -456,14 +547,14 @@ void MainWindow::onVolumeChanged(int value)
     m_volume = std::clamp(value, 0, 100);
     m_hud->setVolume(m_volume);
     m_sink.setVolume(m_volume / 100.0);
-    QSettings().setValue("audio/volume", m_volume);
+    if (m_volume > 0)
+        QSettings().setValue("audio/volume", m_volume);
 }
 
 void MainWindow::onMuteToggled(bool muted)
 {
     m_muted = muted;
     m_sink.setMuted(muted);
-    QSettings().setValue("audio/muted", muted);
     m_hud->setMuted(muted);
 }
 
@@ -482,17 +573,13 @@ void MainWindow::onToggleFullscreen()
         return;
     m_isFullscreen = !m_isFullscreen;
     if (m_isFullscreen) {
-        m_wasMaximized = isMaximized();
         m_viewerLayout->removeWidget(m_hud);
         m_hud->setParent(m_video);
         setPanelsVisible(false);
-        showFullScreen();
+        setPlaybackFullscreen(true);
         positionFullscreenHud();
     } else {
-        if (m_wasMaximized)
-            showMaximized();
-        else
-            showNormal();
+        setPlaybackFullscreen(false);
         m_hud->setParent(m_video->parentWidget());
         m_viewerLayout->addWidget(m_hud);
         setPanelsVisible(true);
@@ -509,16 +596,17 @@ void MainWindow::setPanelsVisible(bool visible)
     m_segDock->setVisible(visible && m_showSegments);
     menuBar()->setVisible(visible);
     statusBar()->setVisible(visible);
-    centralWidget()->layout()->setContentsMargins(visible ? 14 : 0, visible ? 8 : 0,
-                                                  visible ? (m_showSegments ? 8 : 14) : 0,
-                                                  visible ? 6 : 0);
+    centralWidget()->layout()->setContentsMargins(
+        visible ? kWorkspaceSide : 0, visible ? kWorkspaceTop : 0,
+        visible ? (m_showSegments ? kDockGap : kWorkspaceSide) : 0,
+        visible ? kWorkspaceBottom : 0);
     m_viewerLayout->setContentsMargins(visible ? 1 : 0, visible ? 1 : 0,
                                        visible ? 1 : 0, visible ? 1 : 0);
 }
 
 void MainWindow::positionFullscreenHud()
 {
-    const int margin = 18;
+    const int margin = 12;
     const int width = std::min(900, m_video->width() - 2 * margin);
     const int height = m_hud->sizeHint().height();
     m_hud->setGeometry((m_video->width() - width) / 2, m_video->height() - height - margin,
@@ -534,7 +622,9 @@ void MainWindow::setSegmentsVisible(bool visible)
     m_showSegments = visible;
     m_segDock->setVisible(visible && !m_isFullscreen);
     if (!m_isFullscreen)
-        centralWidget()->layout()->setContentsMargins(14, 8, visible ? 8 : 14, 6);
+        centralWidget()->layout()->setContentsMargins(kWorkspaceSide, kWorkspaceTop,
+                                                       visible ? kDockGap : kWorkspaceSide,
+                                                       kWorkspaceBottom);
 }
 
 void MainWindow::onPlaybackEnded()
@@ -681,7 +771,7 @@ void MainWindow::onSegmentDelete()
     rebuildSegmentTable();
     syncTimelineFromModel();
     if (!selected.isEmpty())
-        statusBar()->showMessage(tr("已删除 %1 个片段").arg(selected.size()), 2500);
+    statusBar()->showMessage(tr("已删除 %n 个片段", nullptr, selected.size()), 2500);
 }
 
 void MainWindow::onSegmentDoubleClicked(int row, int)
@@ -734,10 +824,8 @@ void MainWindow::rebuildSegmentTable()
     for (int i = 0; i < m_segments.size(); ++i)
         updateSegmentRow(i);
 
-    m_segmentCount->setText(tr("%1 个片段").arg(m_segments.size()));
-    m_segmentPages->setCurrentWidget(m_segments.isEmpty()
-                                         ? static_cast<QWidget *>(m_emptySegments)
-                                         : m_segTable);
+    m_segmentCount->setText(tr("%n 个片段", nullptr, m_segments.size()));
+    m_segmentPages->setCurrentWidget(m_segments.isEmpty() ? m_emptySegments : m_segTable);
     updateSegmentActions();
 }
 
@@ -750,8 +838,8 @@ void MainWindow::updateSegmentActions()
                        : m_segTable->selectionModel()->isSelected(current) ? current.row()
                        : rows.first().row();
     m_timeline->setSelectedIndex(active);
-    m_locateBtn->setEnabled(!rows.isEmpty());
-    m_deleteBtn->setEnabled(!rows.isEmpty());
+    m_locateAction->setEnabled(!rows.isEmpty());
+    m_deleteAction->setEnabled(!rows.isEmpty());
     m_exportSelBtn->setEnabled(!exporting && !rows.isEmpty());
     m_exportAllBtn->setEnabled(!exporting && !m_segments.isEmpty());
     for (auto *action : m_exportSelectedActions)
@@ -836,7 +924,7 @@ void MainWindow::onExport(bool selectedOnly)
     }
     if (FfmpegPath::current().isEmpty()) {
         QMessageBox::warning(this, tr("缺少 FFmpeg"),
-                             tr("未找到 ffmpeg.exe。\n请先在“文件 → 设置 FFmpeg 路径…”中指定。"));
+                             tr("未找到 FFmpeg。\n请先在“文件 → 设置 FFmpeg 路径…”中指定。"));
         onSetFfmpegPath();
         return;
     }
@@ -891,9 +979,9 @@ void MainWindow::onSetFfmpegPath()
 {
     const QString current = FfmpegPath::current();
     const QString file = QFileDialog::getOpenFileName(
-        this, tr("选择 ffmpeg.exe"),
+        this, tr("选择 FFmpeg 程序"),
         current.isEmpty() ? QString() : QFileInfo(current).absolutePath(),
-        tr("可执行文件 (ffmpeg.exe *.exe);;所有文件 (*)"));
+        QString(), nullptr, QFileDialog::DontUseNativeDialog);
     if (file.isEmpty())
         return;
     if (FfmpegPath::setCustom(file))
@@ -905,20 +993,21 @@ void MainWindow::onSetFfmpegPath()
 
 void MainWindow::onAbout()
 {
+    const QString name = QApplication::applicationDisplayName();
     QMessageBox::about(
-        this, tr("关于"),
-        tr("<h3>Qt 视频播放器</h3>"
+        this, tr("关于 %1").arg(name),
+        tr("<h3>%1</h3>"
            "<p>基于 Qt 6 与 FFmpeg 的桌面视频播放器（剪辑风格界面）。</p>"
            "<ul>"
            "<li>主流视频格式（FFmpeg 解码）</li>"
            "<li>倍速 0.1x ~ 16.0x（步进 0.1，变速不变调）</li>"
-           "<li>宽幅时间线：拖拽移动/拖边调整片段，入出点手柄</li>"
            "<li>设出点后自动添加片段，支持多片段</li>"
            "<li>无损导出：流复制（-c copy），不重新编码</li>"
            "<li>全屏播放：F / 双击画面，Esc 退出</li>"
            "</ul>"
-           "<p>FFmpeg：%1</p>")
-        .arg(FfmpegPath::current().isEmpty() ? tr("未找到") : FfmpegPath::current()));
+           "<p>FFmpeg：%2</p>")
+        .arg(name.toHtmlEscaped(),
+             FfmpegPath::current().isEmpty() ? tr("未找到") : FfmpegPath::current().toHtmlEscaped()));
 }
 
 void MainWindow::onShortcuts()
@@ -933,7 +1022,8 @@ void MainWindow::onShortcuts()
            "Home / End　跳到开头 / 结尾\n"
            "F / Esc　切换全屏 / 退出全屏\n"
            "[ / ]　设入点 / 设出点并添加片段\n"
-           "Enter / Delete　在片段列表中定位 / 删除\n"
+           "Enter　在片段列表中定位\n"
+           "Backspace / Delete　删除选中的片段\n"
            "Ctrl+B　显示 / 隐藏片段面板\n"
            "Ctrl+E　导出全部片段"));
 }
@@ -954,7 +1044,8 @@ void MainWindow::onOpen()
     const QString file = QFileDialog::getOpenFileName(
         this, tr("打开视频文件"), dir,
         tr("视频文件 (*.mp4 *.mkv *.avi *.mov *.wmv *.flv *.webm *.ts *.m2ts *.mpg "
-           "*.mpeg *.3gp *.rm *.rmvb *.vob *.m4v *.ogv *.asf);;所有文件 (*)"));
+           "*.mpeg *.3gp *.rm *.rmvb *.vob *.m4v *.ogv *.asf);;所有文件 (*)"),
+        nullptr, QFileDialog::DontUseNativeDialog);
     if (file.isEmpty())
         return;
     loadMedia(file);
@@ -963,30 +1054,31 @@ void MainWindow::onOpen()
 void MainWindow::rebuildRecentMenu()
 {
     const auto paths = QSettings().value("file/recent").toStringList();
-    for (auto *menu : {m_recentMenu, m_recentButtonMenu}) {
-        menu->clear();
-        for (const QString &path : paths) {
-            const QFileInfo info(path);
-            if (!info.isFile())
-                continue;
-            const QString name = info.fileName();
-            const QString label = menu->fontMetrics().elidedText(name, Qt::ElideMiddle, 260);
-            auto *action = menu->addAction(QString(label).replace("&", "&&"),
-                                           this, [this, path] { loadMedia(path); });
-            action->setToolTip(QDir::toNativeSeparators(path));
-        }
-        if (menu->isEmpty())
-            menu->addAction(tr("暂无最近文件"))->setEnabled(false);
-        menu->setToolTipsVisible(true);
+    m_recentMenu->clear();
+    for (const QString &path : paths) {
+        const QFileInfo info(path);
+        if (!info.isFile())
+            continue;
+        const QString name = info.fileName();
+        const QString label = m_recentMenu->fontMetrics().elidedText(name, Qt::ElideMiddle, 260);
+        auto *action = m_recentMenu->addAction(QString(label).replace("&", "&&"),
+                                               this, [this, path] { loadMedia(path); });
+        action->setToolTip(QDir::toNativeSeparators(path));
     }
+    if (m_recentMenu->isEmpty())
+        m_recentMenu->addAction(tr("暂无最近文件"))->setEnabled(false);
+    m_recentMenu->setToolTipsVisible(true);
 }
 
 void MainWindow::rememberFile(const QString &path)
 {
     QSettings settings;
     auto paths = settings.value("file/recent").toStringList();
-    paths.removeIf([&path](const QString &entry) {
-        return entry.compare(path, Qt::CaseInsensitive) == 0 || !QFileInfo(entry).isFile();
+    const QString canonical = QFileInfo(path).canonicalFilePath();
+    paths.removeIf([&path, &canonical](const QString &entry) {
+        const QFileInfo previous(entry);
+        return entry == path || !previous.isFile() ||
+               (!canonical.isEmpty() && previous.canonicalFilePath() == canonical);
     });
     paths.prepend(path);
     while (paths.size() > 8)
@@ -1021,14 +1113,12 @@ void MainWindow::loadMedia(const QString &path)
     m_duration = m_decoder.duration();
     m_fps = m_decoder.fps() > 0 ? m_decoder.fps() : 25.0;
 
-    m_sink.setPaused(true);
     if (m_decoder.hasAudio()) {
-        if (!m_sink.open(&m_ring)) {
+        m_sink.setVolume(m_volume / 100.0);
+        m_sink.setMuted(m_muted);
+        if (!m_sink.open(m_ring, m_decoder)) {
             m_decoder.setAudioEnabled(false);
             statusBar()->showMessage(tr("音频输出不可用，仅播放视频画面"), 5000);
-        } else {
-            m_sink.setVolume(m_volume / 100.0);
-            m_sink.setMuted(m_muted);
         }
     }
 
@@ -1046,7 +1136,6 @@ void MainWindow::closeMedia()
     m_decoder.setAudioEnabled(false);
     m_sink.close();
     m_decoder.closeMedia();
-    m_ring.clear();
     m_video->clearImage();
     m_lastFrame = QImage();
     m_lastFramePts = 0.0;
@@ -1071,37 +1160,42 @@ void MainWindow::updateUiForMedia()
     m_hud->setDuration(m_duration);
     m_hud->setPosition(0.0);
 
+    updateMediaLabels();
+    refreshMarkLabel();
+    rebuildSegmentTable();
+    setPlayingUi(false);
+}
+
+void MainWindow::updateMediaLabels()
+{
+    const bool hasMedia = m_decoder.isOpen();
     const QFileInfo info(m_currentFile);
-    const QString title = hasMedia ? info.fileName() : tr("Qt 视频播放器");
+    const QString appName = QApplication::applicationDisplayName();
+    const QString title = hasMedia ? info.fileName() : QString();
+    m_mediaTitle->setVisible(hasMedia);
+    m_mediaDetails->setVisible(hasMedia);
     m_mediaTitle->setAccessibleName(title);
     m_mediaTitle->setText(m_mediaTitle->fontMetrics().elidedText(title, Qt::ElideMiddle,
                                                                 m_mediaTitle->width()));
     m_mediaTitle->setToolTip(hasMedia ? QDir::toNativeSeparators(m_currentFile) : QString());
-    setWindowTitle(hasMedia ? tr("%1 · Qt 视频播放器").arg(title) : title);
+    setWindowTitle(hasMedia ? tr("%1 · %2").arg(title, appName) : appName);
 
     const QSize size = m_decoder.videoSize();
     m_mediaDetails->setText(hasMedia ? tr("%1 × %2  ·  %3 fps  ·  %4")
                                           .arg(size.width()).arg(size.height()).arg(m_fps, 0, 'f', 2)
                                           .arg(info.suffix().toUpper())
-                                    : tr("本地播放与片段剪辑"));
+                                    : QString());
     m_mediaDetails->setToolTip(hasMedia ? tr("视频 %1\n音频 %2")
                                              .arg(m_decoder.videoCodecInfo(),
                                                   m_decoder.hasAudio() ? m_decoder.audioCodecInfo()
                                                                        : tr("无音轨"))
                                         : QString());
-    m_emptySegments->setText(hasMedia ? tr("用 [ 标记入点，用 ] 设出点并添加片段。")
-                                     : tr("打开视频后即可标记片段。"));
-    refreshMarkLabel();
-    rebuildSegmentTable();
-    setPlayingUi(false);
 }
 
 void MainWindow::setPlayingUi(bool playing)
 {
     m_playAction->setText(playing ? tr("暂停") : tr("播放"));
     m_hud->setPlaying(playing);
-    m_statusInfo->setText(!m_decoder.isOpen() ? tr("未打开视频")
-                         : playing ? tr("正在播放") : tr("已暂停"));
 }
 
 // ================= 事件 =================
@@ -1157,6 +1251,37 @@ void MainWindow::dropEvent(QDropEvent *event)
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == qApp && event->type() == QEvent::FileOpen) {
+        const QString path = static_cast<QFileOpenEvent *>(event)->file();
+        if (!path.isEmpty()) {
+            openFile(path);
+            return true;
+        }
+    }
+    if (event->type() == QEvent::Wheel && m_decoder.isOpen() &&
+        (watched == m_video || watched == m_timeline ||
+         (watched->parent() == m_hud && qobject_cast<HudScrub *>(watched)))) {
+        auto *wheel = static_cast<QWheelEvent *>(event);
+        if (const int ticks = wheel->angleDelta().y(); ticks != 0) {
+            onSeekOffset(-5.0 * ticks / 120.0);
+            if (m_isFullscreen)
+                m_hud->activity();
+            wheel->accept();
+            return true;
+        }
+    }
+    if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) &&
+        !QApplication::activeModalWidget() && !QApplication::activePopupWidget()) {
+        const auto *widget = qobject_cast<QWidget *>(watched);
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (widget && widget->window() == this && key->key() == Qt::Key_Space &&
+            key->modifiers() == Qt::NoModifier && m_decoder.isOpen()) {
+            if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
+                onPlayPause();
+            key->accept();
+            return true;
+        }
+    }
     if (watched == m_video && m_hud && m_isFullscreen) {
         if (event->type() == QEvent::Resize)
             positionFullscreenHud();
@@ -1165,13 +1290,15 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     } else if (watched == m_mediaTitle && event->type() == QEvent::Resize) {
         m_mediaTitle->setText(m_mediaTitle->fontMetrics().elidedText(m_mediaTitle->accessibleName(),
                                                                     Qt::ElideMiddle, m_mediaTitle->width()));
-    } else if (watched == m_segTable && event->type() == QEvent::KeyPress) {
+    } else if ((watched == m_segTable || watched == m_timeline) && event->type() == QEvent::KeyPress) {
         const auto *key = static_cast<QKeyEvent *>(event);
-        if (key->key() == Qt::Key_Delete) {
-            onSegmentDelete();
+        if (key->modifiers() == Qt::NoModifier &&
+            (key->key() == Qt::Key_Backspace || key->key() == Qt::Key_Delete)) {
+            if (!key->isAutoRepeat())
+                onSegmentDelete();
             return true;
         }
-        if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
+        if (watched == m_segTable && (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)) {
             onSegmentLocate();
             return true;
         }
@@ -1191,10 +1318,6 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
             onToggleFullscreen();
         else
             QMainWindow::keyPressEvent(event);
-        break;
-    case Qt::Key_Space:
-        if (!event->isAutoRepeat())
-            onPlayPause();
         break;
     case Qt::Key_Left:
         onSeekOffset(-5);

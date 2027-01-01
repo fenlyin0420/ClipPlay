@@ -7,7 +7,7 @@
 //   rate > 1  输出变短（音频加速，音调不变）
 //   rate < 1  输出变长（音频减速，音调不变）
 // 实现要点：
-//   - 分析 hop A=1024 固定；合成 hop S = A/rate 随倍速变化；
+//   - 分析 hop A=1024 固定；合成位置由累计输入位置除以倍速得到；
 //   - 窗长 N = 2*max(A, S)（Hann），保证合成放置连续无空隙；
 //   - 归一化重叠添加：acc += x*w^2, norm += w^2, out = acc/norm，
 //     常量信号在任何倍速下精确重建，适合 0.1x ~ 16x 播放倍速。
@@ -22,6 +22,7 @@ public:
 
     void setRate(double rate); // 播放倍速（>0），改变时内部重置
     double rate() const { return m_rate; }
+    double inputWindowSeconds() const { return static_cast<double>(m_N) / kSampleRate; }
     void reset();
 
     // 处理输入（s16 交错，frames = 每通道样本数），
@@ -33,10 +34,10 @@ public:
 
 private:
     void configure(); // 依据 m_rate 计算 S/N/M 并重建缓冲
+    void placeWindow(std::vector<int16_t> &out);
 
     double m_rate = 1.0;
     int m_A = kAnalysisHop;
-    int m_S = kAnalysisHop;  // 合成 hop
     int m_N = 2048;          // 窗长
     int m_M = 0;             // 累积器长度（输出帧）
 

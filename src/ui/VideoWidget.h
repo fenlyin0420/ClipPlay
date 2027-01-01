@@ -1,12 +1,13 @@
 #pragma once
 #include <QWidget>
 #include <QImage>
-#include <QTimer>
+#include <QElapsedTimer>
 
 class QLabel;
+class QPushButton;
 
 // 视频画面显示：保持宽高比居中缩放，黑色背景。
-// 双击切换全屏；滚轮微调进度（±5 秒）。
+// 双击切换全屏。
 class VideoWidget : public QWidget
 {
     Q_OBJECT
@@ -17,24 +18,28 @@ public:
     void clearImage();
     void setMediaAvailable(bool available);
     void setDropActive(bool active);
+    void retranslateUi();
 
 signals:
-    void doubleClicked();
-    void seekOffset(double deltaSeconds); // 滚轮微调
+    void doubleClicked(bool restorePlayback);
     void clicked();                       // 单击 = 播放/暂停切换
     void openRequested();
 
 protected:
+    void changeEvent(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
-    void wheelEvent(QWheelEvent *event) override;
 
 private:
+    void updateEmptyGlyph();
     QImage m_image;
     QWidget *m_empty = nullptr;
-    QLabel *m_emptyHint = nullptr;
-    QTimer m_clickTimer;
+    QLabel *m_emptyGlyph = nullptr;
+    QLabel *m_emptyTitle = nullptr;
+    QPushButton *m_openButton = nullptr;
+    QElapsedTimer m_lastClick;
     bool m_mediaAvailable = false;
     bool m_dropActive = false;
     bool m_doubleClick = false;

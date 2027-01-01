@@ -1,35 +1,35 @@
 #pragma once
 #include <cstdint>
-#include <vector>
+#include <deque>
 #include <mutex>
-#include <condition_variable>
+#include <vector>
 
-// 线程安全的 PCM 环形缓冲区（字节流，s16 交错）。
-// 生产者：解码线程 push；消费者：WASAPI 输出线程 read。
+// 有界 PCM 缓冲。每段数据带有相对于本次播放或跳转起点的字节位置。
 class AudioRing
 {
 public:
-    explicit AudioRing(size_t capacityBytes = 48000 * 2 * 2 * 2); // 默认约 2 秒
-    ~AudioRing();
+    explicit AudioRing(size_t capacityBytes);
 
-    void setCapacity(size_t bytes);
-    size_t capacity() const;
-
-    // 非阻塞写入：最多写入 free 空间，返回实际写入字节数（偶数对齐）。
-    size_t push(const uint8_t *data, size_t bytes);
-    // 非阻塞读取：返回实际读出的字节数。
-    size_t read(uint8_t *out, size_t maxBytes);
-
+    size_t push(const uint8_t *data, size_t bytes, int64_t offset);
+    // 没有对应时间的数据时输出静音，同时丢弃已经错过播放时间的数据。
+    void render(uint8_t *out, size_t bytes, int64_t offset, uint64_t generation);
     size_t readable() const;
-    size_t writable() const;
-
-    void clear();
+    void reset(uint64_t generation);
 
 private:
+    struct Span
+    {
+        int64_t offset;
+        size_t bytes;
+    };
+
+    void consume(size_t bytes);
+
     mutable std::mutex m_mutex;
-    std::condition_variable m_cv;
     std::vector<uint8_t> m_buf;
-    size_t m_r = 0;
-    size_t m_w = 0;
+    std::deque<Span> m_spans;
+    size_t m_read = 0;
+    size_t m_write = 0;
     size_t m_count = 0;
+    uint64_t m_generation = 0;
 };

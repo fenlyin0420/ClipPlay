@@ -50,6 +50,7 @@ public:
     void setRate(double rate);
     void setLoop(bool loop);
     void setFullscreen(bool fullscreen);
+    void retranslateUi();
     void activity();
 
 signals:
@@ -68,6 +69,7 @@ protected:
 
 private:
     void showRateMenu();
+    void updateFullscreenLabel();
 
     QToolButton *m_playBtn = nullptr;
     QToolButton *m_stopBtn = nullptr;
@@ -82,6 +84,7 @@ private:
     QToolButton *m_fullscreenBtn = nullptr;
     QTimer *m_hideTimer = nullptr;
     bool m_fullscreen = false;
+    bool m_playing = false;
     double m_duration = 0.0;
     double m_rate = 1.0;
 };

@@ -2,12 +2,12 @@
 #include "PlayerStyle.h"
 
 #include <QApplication>
+#include <QEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QVBoxLayout>
-#include <QWheelEvent>
 
 VideoWidget::VideoWidget(QWidget *parent)
     : QWidget(parent)
@@ -15,54 +15,54 @@ VideoWidget::VideoWidget(QWidget *parent)
     setMinimumSize(320, 180);
     setMouseTracking(true);
     setFocusPolicy(Qt::ClickFocus);
-    setAccessibleName(tr("视频画面"));
 
     m_empty = new QWidget(this);
     auto *emptyLayout = new QVBoxLayout(m_empty);
-    emptyLayout->setContentsMargins(16, 8, 16, 8);
-    emptyLayout->setSpacing(8);
-    auto *glyph = new QLabel(m_empty);
-    glyph->setObjectName("emptyGlyph");
-    glyph->setPixmap(PlayerStyle::icon(PlayerStyle::Icon::Video).pixmap(QSize(36, 36), devicePixelRatioF()));
-    glyph->setAlignment(Qt::AlignCenter);
-    glyph->setFixedSize(58, 50);
-    glyph->setAttribute(Qt::WA_TransparentForMouseEvents);
-    auto *title = new QLabel(tr("打开视频"), m_empty);
-    title->setObjectName("emptyTitle");
-    m_emptyHint = new QLabel(tr("将本地视频拖到这里"), m_empty);
-    m_emptyHint->setProperty("muted", true);
-    auto *open = new QPushButton(tr("选择文件"), m_empty);
-    open->setIcon(PlayerStyle::icon(PlayerStyle::Icon::Open, true));
-    open->setProperty("primary", true);
-    open->setToolTip(tr("打开视频（Ctrl+O）"));
-    open->setCursor(Qt::PointingHandCursor);
-    connect(open, &QPushButton::clicked, this, &VideoWidget::openRequested);
-    emptyLayout->addWidget(glyph, 0, Qt::AlignHCenter);
-    emptyLayout->addWidget(title, 0, Qt::AlignHCenter);
-    emptyLayout->addWidget(m_emptyHint, 0, Qt::AlignHCenter);
-    emptyLayout->addSpacing(3);
-    emptyLayout->addWidget(open, 0, Qt::AlignHCenter);
+    emptyLayout->setContentsMargins(12, 6, 12, 6);
+    emptyLayout->setSpacing(6);
+    m_emptyGlyph = new QLabel(m_empty);
+    m_emptyGlyph->setObjectName("emptyGlyph");
+    m_emptyGlyph->setAlignment(Qt::AlignCenter);
+    m_emptyGlyph->setFixedSize(46, 42);
+    m_emptyGlyph->setAttribute(Qt::WA_TransparentForMouseEvents);
+    updateEmptyGlyph();
+    m_emptyTitle = new QLabel(m_empty);
+    m_emptyTitle->setObjectName("emptyTitle");
+    m_openButton = new QPushButton(m_empty);
+    m_openButton->setIcon(PlayerStyle::icon(PlayerStyle::Icon::Open, true));
+    m_openButton->setProperty("primary", true);
+    m_openButton->setCursor(Qt::PointingHandCursor);
+    connect(m_openButton, &QPushButton::clicked, this, &VideoWidget::openRequested);
+    emptyLayout->addWidget(m_emptyGlyph, 0, Qt::AlignHCenter);
+    emptyLayout->addWidget(m_emptyTitle, 0, Qt::AlignHCenter);
+    emptyLayout->addSpacing(2);
+    emptyLayout->addWidget(m_openButton, 0, Qt::AlignHCenter);
 
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(m_empty, 0, Qt::AlignCenter);
+    retranslateUi();
+}
 
-    m_clickTimer.setSingleShot(true);
-    connect(&m_clickTimer, &QTimer::timeout, this, &VideoWidget::clicked);
+void VideoWidget::retranslateUi()
+{
+    setAccessibleName(tr("视频画面"));
+    m_emptyTitle->setText(tr("打开视频"));
+    m_openButton->setText(tr("选择文件"));
+    m_openButton->setToolTip(tr("打开视频（Ctrl+O）"));
 }
 
 void VideoWidget::setMediaAvailable(bool available)
 {
     m_mediaAvailable = available;
     m_empty->setVisible(!available);
-    m_clickTimer.stop();
+    m_lastClick.invalidate();
     m_doubleClick = false;
 }
 
 void VideoWidget::setDropActive(bool active)
 {
     m_dropActive = active;
-    m_emptyHint->setText(active ? tr("松开鼠标以打开视频") : tr("将本地视频拖到这里"));
     update();
 }
 
@@ -77,10 +77,23 @@ void VideoWidget::clearImage()
     setImage({});
 }
 
+void VideoWidget::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange && m_emptyGlyph)
+        updateEmptyGlyph();
+}
+
+void VideoWidget::updateEmptyGlyph()
+{
+    m_emptyGlyph->setPixmap(PlayerStyle::icon(PlayerStyle::Icon::Video)
+                                .pixmap(QSize(30, 30), devicePixelRatioF()));
+}
+
 void VideoWidget::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
-    p.fillRect(rect(), m_mediaAvailable ? Qt::black : QColor("#101520"));
+    p.fillRect(rect(), m_mediaAvailable ? QBrush(Qt::black) : palette().base());
     if (!m_image.isNull()) {
         p.setRenderHint(QPainter::SmoothPixmapTransform);
         const QSize scaled = m_image.size().scaled(size(), Qt::KeepAspectRatio);
@@ -89,10 +102,22 @@ void VideoWidget::paintEvent(QPaintEvent *)
         p.drawImage(target, m_image);
     }
     if (m_dropActive) {
-        p.fillRect(rect(), QColor(93, 144, 219, 62));
-        p.setPen(QPen(QColor("#a9c9ff"), 2, Qt::DashLine));
-        p.drawRoundedRect(rect().adjusted(6, 6, -7, -7), 7, 7);
+        QColor overlay = palette().highlight().color();
+        overlay.setAlpha(42);
+        p.fillRect(rect(), overlay);
+        p.setPen(QPen(palette().highlight(), 2, Qt::DashLine));
+        p.drawRoundedRect(rect().adjusted(5, 5, -6, -6), 4, 4);
     }
+}
+
+void VideoWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (m_mediaAvailable && event->button() == Qt::LeftButton) {
+        m_doubleClick = false;
+        event->accept();
+        return;
+    }
+    QWidget::mousePressEvent(event);
 }
 
 void VideoWidget::mouseDoubleClickEvent(QMouseEvent *event)
@@ -101,9 +126,11 @@ void VideoWidget::mouseDoubleClickEvent(QMouseEvent *event)
         QWidget::mouseDoubleClickEvent(event);
         return;
     }
-    m_clickTimer.stop();
+    const bool restorePlayback = m_lastClick.isValid() &&
+                                 m_lastClick.elapsed() <= QApplication::doubleClickInterval();
+    m_lastClick.invalidate();
     m_doubleClick = true;
-    emit doubleClicked();
+    emit doubleClicked(restorePlayback);
     event->accept();
 }
 
@@ -115,18 +142,9 @@ void VideoWidget::mouseReleaseEvent(QMouseEvent *event)
     }
     if (m_doubleClick)
         m_doubleClick = false;
-    else if (rect().contains(event->position().toPoint()))
-        m_clickTimer.start(QApplication::doubleClickInterval());
-    event->accept();
-}
-
-void VideoWidget::wheelEvent(QWheelEvent *event)
-{
-    const int delta = event->angleDelta().y();
-    if (!m_mediaAvailable || delta == 0) {
-        event->ignore();
-        return;
+    else if (rect().contains(event->position().toPoint())) {
+        m_lastClick.start();
+        emit clicked();
     }
-    emit seekOffset(delta > 0 ? 5.0 : -5.0);
     event->accept();
 }

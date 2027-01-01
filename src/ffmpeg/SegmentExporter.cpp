@@ -121,7 +121,7 @@ bool SegmentExporter::runFfmpeg(const QStringList &args, double totalDuration,
 std::pair<bool, QString> SegmentExporter::doExport(const QList<Segment> &segments, const Options &opts)
 {
     if (FfmpegPath::current().isEmpty())
-        return {false, tr("未找到 ffmpeg.exe，请先在“文件”菜单中设置 FFmpeg 路径。")};
+        return {false, tr("未找到 FFmpeg，请先在“文件”菜单中设置 FFmpeg 路径。")};
 
     const QFileInfo inInfo(opts.inputPath);
     if (!inInfo.exists())
@@ -181,7 +181,7 @@ std::pair<bool, QString> SegmentExporter::doExport(const QList<Segment> &segment
             QDir(opts.outDir).filePath(baseName + "_merged." + ext);
         emit logLine(tr("合并 %1 个片段 → %2").arg(partFiles.size()).arg(mergedPath));
 
-        QTemporaryFile listFile(outDir.filePath(".videoplayer-concat-XXXXXX"));
+        QTemporaryFile listFile(outDir.filePath(".clipplay-concat-XXXXXX"));
         if (!listFile.open())
             return {false, tr("无法写入合并清单文件")};
         {

@@ -32,6 +32,13 @@ struct DecodedFrame
     double pts = 0.0; // 秒
 };
 
+struct AudioPlayback
+{
+    int64_t frame;
+    uint64_t generation;
+    bool playing;
+};
+
 // FFmpeg 解码线程：解复用 + 视频/音频解码。
 // 视频帧（RGB32 QImage + pts）进入有界队列，GUI 按媒体时钟取用；
 // 音频重采样为 48k/s16/立体声，经 TimeStretch 变速不变调后推入 AudioRing。
@@ -52,6 +59,7 @@ public:
     void setRate(double rate);          // 播放倍速 0.1 ~ 16
     void requestSeek(double ptsSec);    // 线程安全，异步生效
     double position();
+    AudioPlayback audioPlayback();
     bool hasEnded() const { return m_ended.load(); }
 
     double duration() const { return m_duration; }
@@ -103,10 +111,12 @@ private:
     std::shared_ptr<DecodedFrame> convertVideoFrame(AVFrame *picture, double pts);
     std::shared_ptr<DecodedFrame> takePreviewFrame();
     void queueAudioFrame();
-    void pushAudio(const uint8_t *data, size_t bytes);
+    void flushStretchedAudio();
+    void pushAudio(const int16_t *samples, size_t frames);
     void reinitSws(AVPixelFormat srcFmt, int width, int height);
     double framePts(AVRational streamTimeBase, double fallbackPts) const;
     double positionAt(qint64 now) const; // 由 m_ctrlMutex 保护
+    void startClockLocked();
     void seekLocked(double ptsSec);
     bool paceWait(double pts, double lead = 0.0);
     static QString avErr(int errnum);
@@ -155,11 +165,16 @@ private:
     QElapsedTimer m_wallTimer;
     double m_clockPts = 0.0;
     qint64 m_clockWallMs = 0;
+    double m_audioClockOrigin = 0.0;
+    uint64_t m_audioGeneration = 0;
+    bool m_resumeNeedsSeek = false;
 
     // ---- 音频 ----
     AudioRing *m_ring = nullptr;
     std::atomic<bool> m_audioEnabled{true};
     double m_audioStartPts = 0.0;
+    std::optional<double> m_audioInputEndPts;
+    int64_t m_audioOutputFrame = 0;
     TimeStretch m_stretch;
     std::vector<int16_t> m_swrBuf;
     std::vector<int16_t> m_stretchBuf;

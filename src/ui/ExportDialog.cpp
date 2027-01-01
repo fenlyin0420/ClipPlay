@@ -16,7 +16,7 @@ ExportDialog::ExportDialog(QWidget *parent)
     : QDialog(parent)
 {
     setWindowTitle(tr("导出片段"));
-    setMinimumWidth(500);
+    setMinimumWidth(460);
 
     m_outDirEdit = new QLineEdit(this);
     m_outDirEdit->setPlaceholderText(tr("选择输出目录…"));
@@ -44,7 +44,7 @@ ExportDialog::ExportDialog(QWidget *parent)
     m_infoLabel->setTextFormat(Qt::PlainText);
 
     QFormLayout *form = new QFormLayout;
-    form->setVerticalSpacing(10);
+    form->setVerticalSpacing(7);
     form->addRow(tr("输出目录"), dirRow);
     form->addRow(tr("容器格式"), m_containerBox);
     form->addRow(tr("命名模板"), m_patternEdit);
@@ -63,8 +63,8 @@ ExportDialog::ExportDialog(QWidget *parent)
     });
 
     QVBoxLayout *main = new QVBoxLayout(this);
-    main->setContentsMargins(20, 18, 20, 16);
-    main->setSpacing(13);
+    main->setContentsMargins(14, 12, 14, 10);
+    main->setSpacing(8);
     main->addWidget(m_infoLabel);
     main->addLayout(form);
     main->addWidget(m_mergeCheck);
@@ -87,7 +87,8 @@ void ExportDialog::setDefaults(const QString &inputPath, const QString &lastOutD
 void ExportDialog::browseDir()
 {
     const QString dir = QFileDialog::getExistingDirectory(
-        this, tr("选择输出目录"), m_outDirEdit->text());
+        this, tr("选择输出目录"), m_outDirEdit->text(),
+        QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
     if (!dir.isEmpty())
         m_outDirEdit->setText(dir);
 }

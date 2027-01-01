@@ -1,19 +1,18 @@
 # 生成可分发目录 dist\：windeployqt 收集 Qt DLL + FFmpeg DLL + ffmpeg.exe
 $ErrorActionPreference = "Stop"
 $Root = Split-Path $PSScriptRoot -Parent
-$exe = "$Root/build/VideoPlayer.exe"
+$exe = "$Root/build/ClipPlay.exe"
 if (-not (Test-Path $exe)) { throw "未找到 $exe，请先运行 build.ps1" }
 
 $dist = "$Root/dist"
-if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
-New-Item -ItemType Directory -Path $dist | Out-Null
+New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
-Copy-Item $exe $dist
+Copy-Item -LiteralPath $exe -Destination $dist -Force
 
 # Qt DLL
 $windeployqt = "D:\Applications\QT\6.8.0\mingw_64\bin\windeployqt.exe"
 if (Test-Path $windeployqt) {
-    & $windeployqt --release --no-translations --compiler-runtime "$dist\VideoPlayer.exe"
+    & $windeployqt --release --no-translations --compiler-runtime "$dist\ClipPlay.exe"
     if ($LASTEXITCODE -ne 0) { throw "Qt 运行库部署失败" }
 } else {
     Write-Warning "未找到 windeployqt，请手动拷贝 Qt DLL"

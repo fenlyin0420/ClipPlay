@@ -1,11 +1,11 @@
 #pragma once
-#include <QMainWindow>
 #include <QList>
 #include <QTimer>
 #include "Segment.h"
+#include "platform/AudioSink.h"
+#include "platform/PlaybackWindow.h"
 #include "ffmpeg/DecoderThread.h"
 #include "ffmpeg/AudioRing.h"
-#include "ffmpeg/WasapiSink.h"
 #include "ffmpeg/SegmentExporter.h"
 
 class VideoWidget;
@@ -21,14 +21,16 @@ class QProgressBar;
 class QDockWidget;
 class QVBoxLayout;
 class QDragLeaveEvent;
+class QToolButton;
+class UiLanguage;
 
 // 主窗口（剪辑软件风格深色界面）：
 // 中央 = 视频预览；底部 = 宽幅时间线；右侧 dock = 片段标记与导出面板。
-class MainWindow : public QMainWindow
+class MainWindow : public PlaybackWindow
 {
     Q_OBJECT
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    explicit MainWindow(UiLanguage &language, QWidget *parent = nullptr);
     ~MainWindow() override;
 
     void openFile(const QString &path);
@@ -82,6 +84,9 @@ private:
     void loadMedia(const QString &path);
     void closeMedia();
     void updateUiForMedia();
+    void updateMediaLabels();
+    void rebuildMenus();
+    void retranslateUi();
     void setPlayingUi(bool playing);
     void setPanelsVisible(bool visible);
     void positionFullscreenHud();
@@ -97,6 +102,7 @@ private:
     QList<Segment> segmentsForExport(bool selectedOnly) const;
     void startExportInternal(const QList<Segment> &segs);
 
+    UiLanguage &m_language;
     // ---- UI ----
     VideoWidget *m_video = nullptr;
     TimelineWidget *m_timeline = nullptr;
@@ -107,20 +113,20 @@ private:
     QDockWidget *m_segDock = nullptr;
     QLabel *m_mediaTitle = nullptr;
     QLabel *m_mediaDetails = nullptr;
-    QLabel *m_statusInfo = nullptr;
+    QLabel *m_panelTitle = nullptr;
+    QToolButton *m_panelToggle = nullptr;
     QProgressBar *m_progress = nullptr;
     QMenu *m_recentMenu = nullptr;
-    QMenu *m_recentButtonMenu = nullptr;
     QStackedWidget *m_segmentPages = nullptr;
-    QLabel *m_emptySegments = nullptr;
+    QWidget *m_emptySegments = nullptr;
     QLabel *m_segmentCount = nullptr;
     QPushButton *m_markInBtn = nullptr;
     QPushButton *m_markOutBtn = nullptr;
     QPushButton *m_clearMarksBtn = nullptr;
     QPushButton *m_exportSelBtn = nullptr;
     QPushButton *m_exportAllBtn = nullptr;
-    QPushButton *m_locateBtn = nullptr;
-    QPushButton *m_deleteBtn = nullptr;
+    QAction *m_locateAction = nullptr;
+    QAction *m_deleteAction = nullptr;
     QLabel *m_markLabel = nullptr;
     QTableWidget *m_segTable = nullptr;
 
@@ -136,7 +142,7 @@ private:
     // ---- 核心组件 ----
     DecoderThread m_decoder;
     AudioRing m_ring;
-    WasapiSink m_sink;
+    AudioSink m_sink;
     SegmentExporter m_exporter;
     QTimer *m_tickTimer = nullptr;
 
@@ -149,7 +155,7 @@ private:
     bool m_muted = false;
     bool m_loop = false;
     bool m_isFullscreen = false;
-    bool m_wasMaximized = false;
+    bool m_videoClickWasPlaying = false;
     bool m_showSegments = true;
     QImage m_lastFrame;
     double m_lastFramePts = 0.0;
