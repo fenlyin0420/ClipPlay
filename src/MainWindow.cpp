@@ -37,6 +37,10 @@
 #include <QMimeData>
 #include <QKeyEvent>
 #include <QWheelEvent>
+#include <QMouseEvent>
+#include <QCursor>
+#include <QScreen>
+#include <QPainter>
 #include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QFontDatabase>
@@ -58,6 +62,43 @@ constexpr int kWorkspaceSide = 9;
 constexpr int kWorkspaceTop = 6;
 constexpr int kWorkspaceBottom = 5;
 constexpr int kDockGap = 5;
+constexpr int kFullscreenExitSize = 36;
+constexpr int kFullscreenExitTop = 28;
+constexpr int kFullscreenExitReveal = 96;
+
+class FullscreenExitButton final : public QToolButton
+{
+public:
+    explicit FullscreenExitButton(QWidget *parent) : QToolButton(parent) {
+        setObjectName("fullscreenExitButton");
+        setFixedSize(kFullscreenExitSize, kFullscreenExitSize);
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::NoFocus);
+        setMouseTracking(true);
+        setAutoFillBackground(false);
+        setStyleSheet(QStringLiteral(
+            "QToolButton#fullscreenExitButton { background: transparent; border: none; "
+            "padding: 0; min-width: 0; min-height: 0; }"));
+        setAttribute(Qt::WA_StyledBackground, false);
+    }
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF bounds(QPointF(0, 0), QSizeF(size()));
+        const QPointF center = bounds.center();
+        p.setPen(Qt::NoPen);
+        // No light rim; the disk blends cleanly over both black and bright video.
+        p.setBrush(isDown() ? QColor(24, 24, 24, 222) :
+                   underMouse() ? QColor(35, 35, 35, 224) : QColor(29, 29, 29, 218));
+        p.drawEllipse(bounds.adjusted(1.0, 1.0, -1.0, -1.0));
+        p.setPen(QPen(QColor(240, 240, 240), 1.7, Qt::SolidLine, Qt::RoundCap));
+        constexpr qreal arm = 5.0;
+        p.drawLine(center + QPointF(-arm, -arm), center + QPointF(arm, arm));
+        p.drawLine(center + QPointF(-arm, arm), center + QPointF(arm, -arm));
+    }
+};
+
 
 } // namespace
 
@@ -110,6 +151,21 @@ MainWindow::MainWindow(UiLanguage &language, QWidget *parent)
     m_viewerLayout->setSpacing(0);
     m_video = new VideoWidget(viewer);
     m_viewerLayout->addWidget(m_video, 1);
+
+    m_fullscreenExit = new FullscreenExitButton(m_video);
+    m_fullscreenExit->hide();
+    m_fullscreenExitTimer = new QTimer(this);
+    m_fullscreenExitTimer->setInterval(40);
+    connect(m_fullscreenExitTimer, &QTimer::timeout, this, [this] {
+        if (m_isFullscreen && isActiveWindow())
+            updateFullscreenExit(QCursor::pos());
+        else
+            m_fullscreenExit->hide();
+    });
+    connect(m_fullscreenExit, &QToolButton::clicked, this, [this] {
+        if (m_isFullscreen)
+            onToggleFullscreen();
+    });
     m_hud = new OverlayHud(viewer);
     m_viewerLayout->addWidget(m_hud);
     root->addWidget(viewer, 1);
@@ -450,6 +506,8 @@ void MainWindow::retranslateUi()
     refreshMarkLabel();
     updateSegmentActions();
     setPlayingUi(m_decoder.isOpen() && !m_decoder.pausedState());
+    m_fullscreenExit->setAccessibleName(tr("退出全屏"));
+    m_fullscreenExit->setToolTip(tr("退出全屏"));
     m_hud->retranslateUi();
     m_video->retranslateUi();
     if (m_exporter.isRunning())
@@ -575,13 +633,16 @@ void MainWindow::onToggleFullscreen()
     if (!m_isFullscreen && !m_decoder.isOpen())
         return;
     m_isFullscreen = !m_isFullscreen;
+    m_fullscreenExit->hide();
     if (m_isFullscreen) {
         m_viewerLayout->removeWidget(m_hud);
         m_hud->setParent(m_video);
         setPanelsVisible(false);
         setPlaybackFullscreen(true);
         positionFullscreenHud();
+        m_fullscreenExitTimer->start();
     } else {
+        m_fullscreenExitTimer->stop();
         setPlaybackFullscreen(false);
         m_hud->setParent(m_video->parentWidget());
         m_viewerLayout->addWidget(m_hud);
@@ -614,6 +675,23 @@ void MainWindow::positionFullscreenHud()
     const int height = m_hud->sizeHint().height();
     m_hud->setGeometry((m_video->width() - width) / 2, m_video->height() - height - margin,
                        width, height);
+    m_fullscreenExit->move((m_video->width() - m_fullscreenExit->width()) / 2,
+                           kFullscreenExitTop);
+}
+
+void MainWindow::updateFullscreenExit(const QPoint &globalPos)
+{
+    if (!m_isFullscreen)
+        return;
+    // Use the monitor, not the child video rectangle. The topmost screen pixel
+    // can belong to a frame edge and may not deliver a VideoWidget mouse event.
+    const QRect screenRect = screen() ? screen()->geometry() : frameGeometry();
+    const bool visible = screenRect.contains(globalPos) &&
+                         globalPos.y() - screenRect.top() < kFullscreenExitReveal;
+    if (m_fullscreenExit->isVisible() != visible)
+        m_fullscreenExit->setVisible(visible);
+    if (visible)
+        m_fullscreenExit->raise();
 }
 
 void MainWindow::setSegmentsVisible(bool visible)
@@ -1320,6 +1398,15 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 onPlayPause();
             key->accept();
             return true;
+        }
+    }
+    if (m_isFullscreen && m_fullscreenExit) {
+        if (event->type() == QEvent::MouseMove) {
+            const auto *widget = qobject_cast<QWidget *>(watched);
+            if (widget && widget->window() == this)
+                updateFullscreenExit(static_cast<QMouseEvent *>(event)->globalPosition().toPoint());
+        } else if (watched == this && event->type() == QEvent::WindowDeactivate) {
+            m_fullscreenExit->hide();
         }
     }
     if (watched == m_video && m_hud && m_isFullscreen) {

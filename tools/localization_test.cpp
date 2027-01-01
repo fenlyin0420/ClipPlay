@@ -16,6 +16,10 @@
 #include <QElapsedTimer>
 #include <QThread>
 #include <QEvent>
+#include <QMouseEvent>
+#include <QKeyEvent>
+#include <QScreen>
+#include <QPainter>
 #include <limits>
 #include "MainWindow.h"
 #include "UiLanguage.h"
@@ -149,6 +153,57 @@ int main(int argc,char **argv){
         }
         CHECK(w.isVisible() && probe.shown && probe.hadFrame);
         CHECK(video->hasImage() && hasHudText(w,"Pause"));
+        auto *exit=w.findChild<QToolButton *>("fullscreenExitButton");
+        CHECK(exit && exit->isHidden() && exit->accessibleName()=="Exit Fullscreen");
+        QMetaObject::invokeMethod(&w,"onToggleFullscreen",Qt::DirectConnection);
+        QCoreApplication::processEvents();
+        CHECK(w.isFullScreen() && exit->isHidden());
+        auto moveGlobal=[&](QPoint global) {
+            QMouseEvent event(QEvent::MouseMove,QPointF(w.mapFromGlobal(global)),QPointF(global),
+                              Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+            QCoreApplication::sendEvent(&w,&event);
+        };
+        const QRect monitor=w.screen()->geometry();
+        moveGlobal(monitor.topLeft()+QPoint(20,0));
+        CHECK(exit->isVisible() && qAbs(exit->geometry().center().x()-(video->width()-1)/2)<=1);
+        CHECK(exit->y()==28);
+        moveGlobal(monitor.center());
+        CHECK(exit->isHidden());
+        moveGlobal(QPoint(monitor.center().x(),monitor.top()+95));
+        CHECK(exit->isVisible());
+        moveGlobal(QPoint(monitor.center().x(),monitor.top()+96));
+        CHECK(exit->isHidden());
+        moveGlobal(QPoint(monitor.center().x(),monitor.top()));
+        CHECK(exit->isVisible());
+
+        // Render the actual button on black: the disk is dark, the only light
+        // pixels belong to the centered X, and no bright rim is allowed.
+        QImage rendered(exit->size(),QImage::Format_ARGB32_Premultiplied);
+        rendered.fill(Qt::black);
+        { QPainter painter(&rendered); exit->render(&painter,QPoint(),QRegion(),QWidget::DrawChildren); }
+        double sx=0,sy=0,total=0;
+        for(int y=0;y<rendered.height();++y) for(int x=0;x<rendered.width();++x) {
+            int value=qGray(rendered.pixel(x,y));
+            if(x<10 || x>25 || y<10 || y>25) CHECK(value<=45);
+            if(value>90) { sx+=x*value;sy+=y*value;total+=value; }
+        }
+        CHECK(total>0 && qAbs(sx/total-17.5)<0.4 && qAbs(sy/total-17.5)<0.4);
+        QPoint center=exit->rect().center();
+        QMouseEvent press(QEvent::MouseButtonPress,QPointF(center),QPointF(exit->mapToGlobal(center)),
+                          Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease,QPointF(center),QPointF(exit->mapToGlobal(center)),
+                            Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        QCoreApplication::sendEvent(exit,&press);
+        QCoreApplication::sendEvent(exit,&release);
+        QCoreApplication::processEvents();
+        CHECK(!w.isFullScreen() && exit->isHidden() && hasHudText(w,"Pause"));
+        QMetaObject::invokeMethod(&w,"onToggleFullscreen",Qt::DirectConnection);
+        QCoreApplication::processEvents();
+        CHECK(w.isFullScreen());
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QCoreApplication::sendEvent(&w,&escape);
+        CHECK(!w.isFullScreen() && exit->isHidden());
+        qInfo()<<"PASS: fullscreen top hover, leave, mouse exit, keyboard exit, playback state";
         qInfo()<<"PASS: direct-file first show has video frame, startup"<<launch.elapsed()<<"ms";
         w.removeEventFilter(&probe);
         w.close();

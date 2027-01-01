@@ -92,6 +92,7 @@ private:
     void setPlayingUi(bool playing);
     void setPanelsVisible(bool visible);
     void positionFullscreenHud();
+    void updateFullscreenExit(const QPoint &globalPos);
     void setLoop(bool loop);
     void setSegmentsVisible(bool visible);
     void rebuildRecentMenu();
@@ -117,6 +118,8 @@ private:
     QLabel *m_mediaDetails = nullptr;
     QLabel *m_panelTitle = nullptr;
     QToolButton *m_panelToggle = nullptr;
+    QToolButton *m_fullscreenExit = nullptr;
+    QTimer *m_fullscreenExitTimer = nullptr;
     QProgressBar *m_progress = nullptr;
     QMenu *m_recentMenu = nullptr;
     QStackedWidget *m_segmentPages = nullptr;
