@@ -82,6 +82,8 @@ private:
     void doPlay();
     void doPause();
     void doStop();
+    void cancelFrameSteps();
+    void dispatchFrameStep(double basePts);
     bool loadMedia(const QString &path, bool playImmediately = true);
     void finishStartup();
     void closeMedia();
@@ -93,6 +95,10 @@ private:
     void setPanelsVisible(bool visible);
     void positionFullscreenHud();
     void updateFullscreenExit(const QPoint &globalPos);
+    void processFullscreenPointer(const QPoint &globalPos);
+    void hideFullscreenControls();
+    void wakeFullscreenControls(const QPoint &globalPos);
+    void restoreFullscreenCursor();
     void setLoop(bool loop);
     void setSegmentsVisible(bool visible);
     void rebuildRecentMenu();
@@ -160,9 +166,17 @@ private:
     bool m_muted = false;
     bool m_loop = false;
     bool m_isFullscreen = false;
+    bool m_fullscreenControlsHidden = false;
+    QPoint m_fullscreenPointerPos;
+    QPoint m_fullscreenActivityPos;
+    QPoint m_fullscreenHideAnchor;
     bool m_videoClickWasPlaying = false;
     bool m_showSegments = true;
     bool m_startupPending = false;
+    quint64 m_nextFrameStepId = 0;
+    quint64 m_activeFrameStepId = 0;
+    int m_pendingFrameSteps = 0;
+    int m_frameWheelRemainder = 0;
     QImage m_lastFrame;
     double m_lastFramePts = 0.0;
 

@@ -242,7 +242,7 @@ OverlayHud::OverlayHud(QWidget *parent)
             QApplication::activePopupWidget() || QApplication::activeModalWidget()) {
             m_hideTimer->start();
         } else {
-            hide();
+            emit autoHideRequested();
         }
     });
 

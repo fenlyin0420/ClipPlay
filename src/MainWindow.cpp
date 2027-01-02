@@ -65,6 +65,14 @@ constexpr int kDockGap = 5;
 constexpr int kFullscreenExitSize = 36;
 constexpr int kFullscreenExitTop = 28;
 constexpr int kFullscreenExitReveal = 96;
+constexpr int kFullscreenWakeDistance = 12;
+constexpr int kFullscreenActivityDistance = 4;
+
+bool movedEnough(const QPoint &from, const QPoint &to, int distance)
+{
+    const QPoint d = to - from;
+    return qint64(d.x()) * d.x() + qint64(d.y()) * d.y() >= qint64(distance) * distance;
+}
 
 class FullscreenExitButton final : public QToolButton
 {
@@ -158,7 +166,7 @@ MainWindow::MainWindow(UiLanguage &language, QWidget *parent)
     m_fullscreenExitTimer->setInterval(40);
     connect(m_fullscreenExitTimer, &QTimer::timeout, this, [this] {
         if (m_isFullscreen && isActiveWindow())
-            updateFullscreenExit(QCursor::pos());
+            processFullscreenPointer(QCursor::pos());
         else
             m_fullscreenExit->hide();
     });
@@ -296,6 +304,13 @@ MainWindow::MainWindow(UiLanguage &language, QWidget *parent)
 
     connect(&m_decoder, &DecoderThread::playbackEnded, this, &MainWindow::onPlaybackEnded);
     connect(&m_decoder, &DecoderThread::mediaError, this, &MainWindow::onMediaError);
+    connect(&m_decoder, &DecoderThread::frameStepCompleted, this, [this](quint64 id, double pts) {
+        if (id != m_activeFrameStepId)
+            return;
+        m_activeFrameStepId = 0;
+        onTick();
+        dispatchFrameStep(pts);
+    });
     connect(m_video, &VideoWidget::openRequested, this, &MainWindow::onOpen);
     connect(m_video, &VideoWidget::clicked, this, [this] {
         m_videoClickWasPlaying = !m_decoder.pausedState();
@@ -320,6 +335,7 @@ MainWindow::MainWindow(UiLanguage &language, QWidget *parent)
     connect(m_hud, &OverlayHud::rateChanged, this, &MainWindow::onRateChanged);
     connect(m_hud, &OverlayHud::loopToggled, this, &MainWindow::setLoop);
     connect(m_hud, &OverlayHud::fullscreenClicked, this, &MainWindow::onToggleFullscreen);
+    connect(m_hud, &OverlayHud::autoHideRequested, this, &MainWindow::hideFullscreenControls);
 
     connect(m_markInBtn, &QPushButton::clicked, this, &MainWindow::onMarkIn);
     connect(m_markOutBtn, &QPushButton::clicked, this, &MainWindow::onMarkOut);
@@ -529,6 +545,7 @@ void MainWindow::doPlay()
 {
     if (!m_decoder.isOpen())
         return;
+    cancelFrameSteps();
     if (m_decoder.hasEnded() || (m_duration > 0 && m_decoder.position() >= m_duration)) {
         onSeek(0.0);
         m_lastFrame = QImage();
@@ -573,6 +590,7 @@ void MainWindow::onSeek(double pts)
 {
     if (!m_decoder.isOpen())
         return;
+    cancelFrameSteps();
     pts = std::clamp(pts, 0.0, m_duration > 0 ? m_duration : std::max(0.0, pts));
     m_decoder.requestSeek(pts);
 }
@@ -586,10 +604,35 @@ void MainWindow::onFrameStep(int direction)
 {
     if (!m_decoder.isOpen())
         return;
+    if (!direction)
+        return;
     if (!m_decoder.pausedState())
         doPause();
-    const double base = m_lastFrame.isNull() ? m_decoder.position() : m_lastFramePts;
-    onSeek(base + direction / m_fps);
+    // Preserve wheel notches / auto-repeated key presses while decoding.
+    m_pendingFrameSteps = std::clamp(m_pendingFrameSteps + direction, -1000, 1000);
+    if (!m_activeFrameStepId) {
+        const double position = m_decoder.position();
+        const double base = m_lastFrame.isNull() || std::abs(position - m_lastFramePts) > 0.12
+                                ? position : m_lastFramePts;
+        dispatchFrameStep(base);
+    }
+}
+
+void MainWindow::cancelFrameSteps()
+{
+    m_pendingFrameSteps = 0;
+    m_activeFrameStepId = 0;
+    m_frameWheelRemainder = 0;
+}
+
+void MainWindow::dispatchFrameStep(double basePts)
+{
+    if (m_activeFrameStepId || !m_pendingFrameSteps || !m_decoder.isOpen() || !m_decoder.pausedState())
+        return;
+    const int direction = m_pendingFrameSteps > 0 ? 1 : -1;
+    m_pendingFrameSteps -= direction;
+    m_activeFrameStepId = ++m_nextFrameStepId;
+    m_decoder.requestFrameStep(basePts, direction, m_activeFrameStepId);
 }
 
 void MainWindow::onRateChanged(double rate)
@@ -598,6 +641,7 @@ void MainWindow::onRateChanged(double rate)
     if (std::fabs(rate - m_rate) < 1e-9)
         return;
 
+    cancelFrameSteps();
     m_rate = rate;
     m_decoder.setRate(rate);
     m_hud->setRate(rate);
@@ -634,6 +678,9 @@ void MainWindow::onToggleFullscreen()
         return;
     m_isFullscreen = !m_isFullscreen;
     m_fullscreenExit->hide();
+    m_fullscreenControlsHidden = false;
+    m_fullscreenPointerPos = m_fullscreenActivityPos = QCursor::pos();
+    restoreFullscreenCursor();
     if (m_isFullscreen) {
         m_viewerLayout->removeWidget(m_hud);
         m_hud->setParent(m_video);
@@ -686,12 +733,72 @@ void MainWindow::updateFullscreenExit(const QPoint &globalPos)
     // Use the monitor, not the child video rectangle. The topmost screen pixel
     // can belong to a frame edge and may not deliver a VideoWidget mouse event.
     const QRect screenRect = screen() ? screen()->geometry() : frameGeometry();
-    const bool visible = screenRect.contains(globalPos) &&
+    const bool visible = !m_fullscreenControlsHidden && screenRect.contains(globalPos) &&
                          globalPos.y() - screenRect.top() < kFullscreenExitReveal;
     if (m_fullscreenExit->isVisible() != visible)
         m_fullscreenExit->setVisible(visible);
     if (visible)
         m_fullscreenExit->raise();
+}
+
+void MainWindow::restoreFullscreenCursor()
+{
+    // Scoped QWidget cursors: other apps and monitors retain their normal cursor.
+    m_video->unsetCursor();
+    unsetCursor();
+}
+
+void MainWindow::hideFullscreenControls()
+{
+    if (!m_isFullscreen || m_fullscreenControlsHidden)
+        return;
+    // Keep interactive controls available while the user is hovering the exit.
+    if (m_fullscreenExit->isVisible() && m_fullscreenExit->underMouse()) {
+        m_hud->activity();
+        return;
+    }
+    m_fullscreenControlsHidden = true;
+    m_fullscreenHideAnchor = m_fullscreenPointerPos;
+    m_hud->hide();
+    m_fullscreenExit->hide();
+    setCursor(Qt::BlankCursor);
+    m_video->setCursor(Qt::BlankCursor);
+}
+
+void MainWindow::wakeFullscreenControls(const QPoint &globalPos)
+{
+    if (!m_isFullscreen)
+        return;
+    m_fullscreenControlsHidden = false;
+    m_fullscreenPointerPos = m_fullscreenActivityPos = globalPos;
+    restoreFullscreenCursor();
+    m_hud->activity();
+    updateFullscreenExit(globalPos);
+}
+
+void MainWindow::processFullscreenPointer(const QPoint &globalPos)
+{
+    if (!m_isFullscreen)
+        return;
+    m_fullscreenPointerPos = globalPos;
+    const QRect screenRect = screen() ? screen()->geometry() : frameGeometry();
+    if (!screenRect.contains(globalPos)) {
+        m_fullscreenExit->hide();
+        return;
+    }
+    if (m_fullscreenControlsHidden) {
+        // Compare to the hide anchor, not the preceding sample. Slow deliberate
+        // movement wakes the HUD; repeated sub-threshold jitter does not add up.
+        if (movedEnough(m_fullscreenHideAnchor, globalPos, kFullscreenWakeDistance))
+            wakeFullscreenControls(globalPos);
+        return;
+    }
+    updateFullscreenExit(globalPos);
+    // Even while visible, tiny oscillations shouldn't endlessly reset the idle timer.
+    if (movedEnough(m_fullscreenActivityPos, globalPos, kFullscreenActivityDistance)) {
+        m_fullscreenActivityPos = globalPos;
+        m_hud->activity();
+    }
 }
 
 void MainWindow::setSegmentsVisible(bool visible)
@@ -1250,6 +1357,7 @@ bool MainWindow::loadMedia(const QString &path, bool playImmediately)
 void MainWindow::closeMedia()
 {
     m_startupPending = false;
+    cancelFrameSteps();
     m_tickTimer->stop();
     m_decoder.setAudioEnabled(false);
     m_sink.close();
@@ -1381,17 +1489,37 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
          (watched->parent() == m_hud && qobject_cast<HudScrub *>(watched)))) {
         auto *wheel = static_cast<QWheelEvent *>(event);
         if (const int ticks = wheel->angleDelta().y(); ticks != 0) {
-            onSeekOffset(-5.0 * ticks / 120.0);
+            if (wheel->modifiers().testFlag(Qt::ControlModifier)) {
+                m_frameWheelRemainder += ticks;
+                const int detents = m_frameWheelRemainder / 120;
+                m_frameWheelRemainder %= 120;
+                if (detents)
+                    onFrameStep(-detents);
+            } else {
+                m_frameWheelRemainder = 0;
+                onSeekOffset(-5.0 * ticks / 120.0);
+            }
             if (m_isFullscreen)
-                m_hud->activity();
+                wakeFullscreenControls(wheel->globalPosition().toPoint());
             wheel->accept();
             return true;
         }
     }
+    if (event->type() == QEvent::KeyRelease &&
+        static_cast<QKeyEvent *>(event)->key() == Qt::Key_Control)
+        m_frameWheelRemainder = 0;
     if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) &&
         !QApplication::activeModalWidget() && !QApplication::activePopupWidget()) {
         const auto *widget = qobject_cast<QWidget *>(watched);
         auto *key = static_cast<QKeyEvent *>(event);
+        if (widget && widget->window() == this && m_decoder.isOpen() &&
+            key->modifiers() == Qt::ControlModifier &&
+            (key->key() == Qt::Key_Left || key->key() == Qt::Key_Right)) {
+            if (event->type() == QEvent::KeyPress)
+                onFrameStep(key->key() == Qt::Key_Left ? -1 : 1);
+            key->accept();
+            return true;
+        }
         if (widget && widget->window() == this && key->key() == Qt::Key_Space &&
             key->modifiers() == Qt::NoModifier && m_decoder.isOpen()) {
             if (event->type() == QEvent::KeyPress && !key->isAutoRepeat())
@@ -1404,16 +1532,23 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
         if (event->type() == QEvent::MouseMove) {
             const auto *widget = qobject_cast<QWidget *>(watched);
             if (widget && widget->window() == this)
-                updateFullscreenExit(static_cast<QMouseEvent *>(event)->globalPosition().toPoint());
+                processFullscreenPointer(static_cast<QMouseEvent *>(event)->globalPosition().toPoint());
+        } else if (event->type() == QEvent::MouseButtonPress ||
+                   event->type() == QEvent::MouseButtonDblClick) {
+            const auto *widget = qobject_cast<QWidget *>(watched);
+            if (widget && widget->window() == this)
+                wakeFullscreenControls(static_cast<QMouseEvent *>(event)->globalPosition().toPoint());
         } else if (watched == this && event->type() == QEvent::WindowDeactivate) {
             m_fullscreenExit->hide();
+            restoreFullscreenCursor();
+        } else if (watched == this && event->type() == QEvent::WindowActivate &&
+                   m_fullscreenControlsHidden) {
+            wakeFullscreenControls(QCursor::pos());
         }
     }
     if (watched == m_video && m_hud && m_isFullscreen) {
         if (event->type() == QEvent::Resize)
             positionFullscreenHud();
-        else if (event->type() == QEvent::MouseMove)
-            m_hud->activity();
     } else if (watched == m_mediaTitle && event->type() == QEvent::Resize) {
         m_mediaTitle->setText(m_mediaTitle->fontMetrics().elidedText(m_mediaTitle->accessibleName(),
                                                                     Qt::ElideMiddle, m_mediaTitle->width()));

@@ -367,6 +367,8 @@ void DecoderThread::closeMedia()
             m_ring->reset(++m_audioGeneration);
     }
     m_seekTarget.store(std::nan(""));
+    m_pendingStep = 0;
+    m_pendingStepId = 0;
     if (m_fmt) {
         avformat_close_input(&m_fmt);
         m_fmt = nullptr;
@@ -438,8 +440,26 @@ void DecoderThread::requestSeek(double ptsSec)
     m_ctrlCond.wakeAll();
 }
 
+void DecoderThread::requestFrameStep(double basePts, int direction, quint64 requestId)
+{
+    if (!direction)
+        return;
+    {
+        QMutexLocker lk(&m_ctrlMutex);
+        seekLocked(std::max(0.0, basePts));
+        m_pendingStep = direction > 0 ? 1 : -1;
+        m_pendingStepId = requestId;
+        // Even silent videos must seek on resume: the stepping decoder may
+        // have consumed a frame after the selected presentation timestamp.
+        m_resumeNeedsSeek = true;
+    }
+    m_ctrlCond.wakeAll();
+}
+
 void DecoderThread::seekLocked(double ptsSec)
 {
+    m_pendingStep = 0;
+    m_pendingStepId = 0;
     m_clockPts = ptsSec;
     m_audioClockOrigin = ptsSec;
     m_resumeNeedsSeek = m_paused && m_audioIdx >= 0 && m_audioEnabled.load();
@@ -746,6 +766,83 @@ void DecoderThread::doSeek(double ptsSec)
     m_lastVideoPts = ptsSec - 1.0 / m_fps;
 }
 
+void DecoderThread::doFrameStep(double basePts, int direction, quint64 requestId)
+{
+    // Seek by stream timestamp, not an approximation using average fps.
+    // Backward steps seek just before the current frame, even at keyframes.
+    const double tick = av_q2d(m_vTimeBase);
+    const int64_t ts = std::llround((basePts + m_startPts) / tick) - (direction < 0 ? 1 : 0);
+    const double eps = std::max(1e-9, tick * 0.25);
+    m_previewTarget.reset();
+    av_frame_unref(m_previewPicture);
+    m_lastVideoPts = basePts - 1.0 / m_fps;
+    bool done = false;
+    bool failed = av_seek_frame(m_fmt, m_videoIdx, ts, AVSEEK_FLAG_BACKWARD) < 0;
+    if (failed)
+        failed = av_seek_frame(m_fmt, -1, static_cast<int64_t>(
+                    std::max(0.0, basePts - (direction < 0 ? 1.0 / m_fps : 0.0) + m_startPts)
+                    * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD) < 0;
+    avcodec_flush_buffers(m_vdec);
+
+    auto saveCandidate = [&](double pts) {
+        av_frame_unref(m_previewPicture);
+        if (av_frame_ref(m_previewPicture, m_frame) >= 0)
+            m_previewPts = pts;
+    };
+    auto receive = [&] {
+        while (!done && !m_stop.load() && std::isnan(m_seekTarget.load()) &&
+               avcodec_receive_frame(m_vdec, m_frame) == 0) {
+            const double pts = framePts(m_frame, m_vTimeBase, m_lastVideoPts + 1.0 / m_fps);
+            m_lastVideoPts = pts;
+            if (direction > 0) {
+                saveCandidate(pts);
+                if (pts > basePts + eps)
+                    done = true;
+            } else if (pts < basePts - eps) {
+                saveCandidate(pts);
+            } else {
+                // At the first frame there is no previous frame; stay there.
+                if (!m_previewPicture->data[0])
+                    saveCandidate(pts);
+                done = true;
+            }
+        }
+    };
+    while (!failed && !done && !m_stop.load() && std::isnan(m_seekTarget.load())) {
+        if (av_read_frame(m_fmt, m_pkt) < 0) {
+            if (avcodec_send_packet(m_vdec, nullptr) >= 0)
+                receive();
+            break;
+        }
+        if (m_pkt->stream_index == m_videoIdx) {
+            if (avcodec_send_packet(m_vdec, m_pkt) >= 0)
+                receive();
+        }
+        av_packet_unref(m_pkt);
+    }
+    if (m_stop.load() || !std::isnan(m_seekTarget.load())) {
+        av_frame_unref(m_previewPicture);
+        return;
+    }
+    auto chosen = takePreviewFrame();
+    double pts = basePts;
+    {
+        QMutexLocker control(&m_ctrlMutex);
+        if (m_stop.load() || !std::isnan(m_seekTarget.load()) || !m_paused)
+            return;
+        if (chosen) {
+            pts = std::max(0.0, chosen->pts);
+            m_clockPts = pts;
+            m_audioClockOrigin = pts;
+            QMutexLocker queue(&m_qMutex);
+            m_frames.clear();
+            m_frames.push_back(std::move(chosen));
+            m_resumeNeedsSeek = true;
+        }
+    }
+    emit frameStepCompleted(requestId, pts);
+}
+
 void DecoderThread::run()
 {
     std::thread audio;
@@ -755,6 +852,8 @@ void DecoderThread::run()
 
     while (true) {
         double seek;
+        int step = 0;
+        quint64 stepId = 0;
         {
             QMutexLocker lk(&m_ctrlMutex);
             while (!m_stop.load() && std::isnan(m_seekTarget.load()) &&
@@ -764,9 +863,16 @@ void DecoderThread::run()
             if (m_stop.load())
                 break;
             seek = m_seekTarget.exchange(std::nan(""));
+            step = m_pendingStep;
+            stepId = m_pendingStepId;
+            m_pendingStep = 0;
+            m_pendingStepId = 0;
         }
         if (!std::isnan(seek)) {
-            doSeek(seek);
+            if (step)
+                doFrameStep(seek, step, stepId);
+            else
+                doSeek(seek);
             continue;
         }
 

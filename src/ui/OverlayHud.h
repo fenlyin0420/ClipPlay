@@ -63,6 +63,7 @@ signals:
     void rateChanged(double rate);
     void loopToggled(bool loop);
     void fullscreenClicked();
+    void autoHideRequested();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

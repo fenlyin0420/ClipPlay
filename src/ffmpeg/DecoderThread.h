@@ -61,6 +61,7 @@ public:
     void startWithPreview();
     void setPaused(bool paused);
     void setRate(double rate);          // 播放倍速 0.1 ~ 16
+    void requestFrameStep(double basePts, int direction, quint64 requestId);
     void requestSeek(double ptsSec);    // 线程安全，异步生效
     double position();
     AudioPlayback audioPlayback();
@@ -99,6 +100,7 @@ public:
     qint64 dbgPaceSleep() const { return m_dbgPaceSleep; }
 
 signals:
+    void frameStepCompleted(quint64 requestId, double pts);
     void playbackEnded();               // 解码到文件末尾
     void mediaError(const QString &msg);
 
@@ -109,6 +111,7 @@ private:
     bool openCodecs(QString *errMsg);
     void closeCodecs();
     void doSeek(double ptsSec);
+    void doFrameStep(double basePts, int direction, quint64 requestId);
     void decodeVideoPacket(AVPacket *pkt);
     void runAudio();
     bool audioWorkCurrent();
@@ -172,6 +175,8 @@ private:
     bool m_paused = true;
     std::atomic<bool> m_stop{false};
     std::atomic<double> m_seekTarget{std::nan("")};
+    int m_pendingStep = 0; // protected by m_ctrlMutex
+    quint64 m_pendingStepId = 0;
     double m_rate = 1.0;
     AVPixelFormat m_srcFmt = AV_PIX_FMT_NONE;
 

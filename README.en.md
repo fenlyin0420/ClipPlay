@@ -39,6 +39,7 @@ Stream-copy export is fast and preserves quality. Clip starts are constrained by
 | `Space` | Play / pause |
 | `←` / `→` | Seek 5 seconds |
 | `,` / `.` | Previous / next frame |
+| `Ctrl+←` / `Ctrl+→` or `Ctrl+wheel` | Step one actual frame |
 | `[` / `]` | Mark in / out |
 | `F` / `Esc` | Fullscreen / exit fullscreen |
 | `Ctrl+B` | Toggle clip panel |

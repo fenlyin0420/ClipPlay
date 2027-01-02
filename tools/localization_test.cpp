@@ -18,6 +18,7 @@
 #include <QEvent>
 #include <QMouseEvent>
 #include <QKeyEvent>
+#include <QWheelEvent>
 #include <QScreen>
 #include <QPainter>
 #include <limits>
@@ -169,12 +170,36 @@ int main(int argc,char **argv){
         CHECK(exit->y()==28);
         moveGlobal(monitor.center());
         CHECK(exit->isHidden());
+        auto *hud=w.findChild<OverlayHud *>();
+        CHECK(hud && hud->isVisible());
+        QMetaObject::invokeMethod(hud,"autoHideRequested",Qt::DirectConnection);
+        CHECK(hud->isHidden() && exit->isHidden());
+        CHECK(video->cursor().shape()==Qt::BlankCursor && w.cursor().shape()==Qt::BlankCursor);
+        for(int i=0;i<50;++i) {
+            moveGlobal(monitor.center()+QPoint((i%3)-1,(i%5)-2));
+            CHECK(hud->isHidden() && video->cursor().shape()==Qt::BlankCursor);
+        }
+        for (int i=1;i<12;++i) {
+            moveGlobal(monitor.center()+QPoint(i,0));
+            CHECK(hud->isHidden());
+        }
+        moveGlobal(monitor.center()+QPoint(12,0));
+        CHECK(hud->isVisible() && video->cursor().shape()!=Qt::BlankCursor);
+        CHECK(w.cursor().shape()!=Qt::BlankCursor);
         moveGlobal(QPoint(monitor.center().x(),monitor.top()+95));
         CHECK(exit->isVisible());
         moveGlobal(QPoint(monitor.center().x(),monitor.top()+96));
         CHECK(exit->isHidden());
         moveGlobal(QPoint(monitor.center().x(),monitor.top()));
         CHECK(exit->isVisible());
+
+        // Idle at the top must hide all three surfaces, including the exit.
+        QMetaObject::invokeMethod(hud,"autoHideRequested",Qt::DirectConnection);
+        CHECK(hud->isHidden() && exit->isHidden());
+        moveGlobal(QPoint(monitor.center().x()+2,monitor.top()));
+        CHECK(exit->isHidden() && hud->isHidden() && video->cursor().shape()==Qt::BlankCursor);
+        moveGlobal(QPoint(monitor.center().x()+15,monitor.top()));
+        CHECK(exit->isVisible() && hud->isVisible() && video->cursor().shape()!=Qt::BlankCursor);
 
         // Render the actual button on black: the disk is dark, the only light
         // pixels belong to the centered X, and no bright rim is allowed.
@@ -200,10 +225,14 @@ int main(int argc,char **argv){
         QMetaObject::invokeMethod(&w,"onToggleFullscreen",Qt::DirectConnection);
         QCoreApplication::processEvents();
         CHECK(w.isFullScreen());
+        moveGlobal(monitor.center());
+        QMetaObject::invokeMethod(hud,"autoHideRequested",Qt::DirectConnection);
+        CHECK(hud->isHidden() && video->cursor().shape()==Qt::BlankCursor);
         QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QCoreApplication::sendEvent(&w,&escape);
-        CHECK(!w.isFullScreen() && exit->isHidden());
-        qInfo()<<"PASS: fullscreen top hover, leave, mouse exit, keyboard exit, playback state";
+        CHECK(!w.isFullScreen() && exit->isHidden() && hud->isVisible());
+        CHECK(video->cursor().shape()!=Qt::BlankCursor && w.cursor().shape()!=Qt::BlankCursor);
+        qInfo()<<"PASS: fullscreen top hover, mouse and keyboard exit, cursor hide/restore, 50 jitter events and 12px movement threshold";
         qInfo()<<"PASS: direct-file first show has video frame, startup"<<launch.elapsed()<<"ms";
         w.removeEventFilter(&probe);
         w.close();
@@ -215,12 +244,12 @@ int main(int argc,char **argv){
         CHECK(w.isVisible() && !w.findChild<VideoWidget *>()->hasImage());
         w.close();
     }
-    if(argc>2){
+    if(argc>3){
         DecoderThread decoder;
         decoder.setAudioEnabled(false);
         QElapsedTimer launch;launch.start();
         QString error;
-        CHECK(decoder.open(QString::fromLocal8Bit(argv[2]),&error));
+        CHECK(decoder.open(QString::fromLocal8Bit(argv[3]),&error));
         const auto openMs=launch.elapsed();
         decoder.startWithPreview();
         QImage image;double pts=0;
@@ -229,6 +258,74 @@ int main(int argc,char **argv){
         CHECK(!image.isNull() && decoder.pausedState() && decoder.position()==0);
         qInfo()<<"PASS: real-file paused first frame"<<image.size()<<"open"<<openMs<<"ms total"<<launch.elapsed()<<"ms";
         decoder.closeMedia();
+    }
+    {
+        UiLanguage lang(app);
+        MainWindow w(lang);
+        w.show();w.openFile(QString::fromLocal8Bit(argv[1]));
+        QMetaObject::invokeMethod(&w,"onPlayPause",Qt::DirectConnection);
+        QMetaObject::invokeMethod(&w,"onSeek",Qt::DirectConnection,Q_ARG(double,1.0));
+        auto *video=w.findChild<VideoWidget *>();
+        auto *time=w.findChild<QLabel *>("timeReadout");
+        CHECK(video && time);
+        auto waitFor=[&](const QString &expected) {
+            QElapsedTimer t;t.start();
+            while(t.elapsed()<2000){
+                QCoreApplication::processEvents();
+                if(time->text().startsWith(expected)){QThread::msleep(60);QCoreApplication::processEvents();return true;}
+                QThread::msleep(3);
+            }
+            qWarning()<<"Expected"<<expected<<"got"<<time->text();return false;
+        };
+        auto key=[&](Qt::Key k) {
+            QKeyEvent event(QEvent::KeyPress,k,Qt::ControlModifier);
+            QCoreApplication::sendEvent(video,&event);
+        };
+        auto wheel=[&](int amount) {
+            QPoint p=video->rect().center();
+            QWheelEvent event(QPointF(p),QPointF(video->mapToGlobal(p)),QPoint(),QPoint(0,amount),Qt::NoButton,
+                              Qt::ControlModifier,Qt::NoScrollPhase,false);
+            QCoreApplication::sendEvent(video,&event);
+        };
+        CHECK(waitFor("00:01.000"));
+        key(Qt::Key_Right);CHECK(waitFor("00:01.040"));
+        key(Qt::Key_Left);CHECK(waitFor("00:01.000"));
+        wheel(-120);CHECK(waitFor("00:01.040"));
+        wheel(120);CHECK(waitFor("00:01.000"));
+        wheel(-360);CHECK(waitFor("00:01.120"));
+        wheel(-60);wheel(-60);CHECK(waitFor("00:01.160"));
+        key(Qt::Key_Left);key(Qt::Key_Left);CHECK(waitFor("00:01.080"));
+        CHECK(hasHudText(w,"Play"));
+        qInfo()<<"PASS: Ctrl+wheel/arrow single-frame controls, queued and partial detents";
+        w.close();
+    }
+    if(argc>2){
+        DecoderThread d;d.setAudioEnabled(false);
+        QString error;CHECK(d.open(QString::fromLocal8Bit(argv[2]),&error));
+        d.startWithPreview();
+        QImage frame;double base=0;
+        QElapsedTimer t;t.start();
+        while(!d.popFrameIfReady(std::numeric_limits<double>::infinity(),frame,base)&&t.elapsed()<2000)
+            QThread::msleep(2);
+        CHECK(!frame.isNull() && qAbs(base)<0.001);
+        const double expected[]={0.08,0.12,0.16,0.20,0.28,0.32,0.36,0.40,0.48,0.52,
+                                  0.48,0.40,0.36,0.32,0.28,0.20,0.16,0.12,0.08,0.0,0.0};
+        quint64 done=0;double selected=0;
+        QObject::connect(&d,&DecoderThread::frameStepCompleted,&app,
+                         [&](quint64 id,double pts){done=id;selected=pts;});
+        for(quint64 j=0;j<sizeof(expected)/sizeof(expected[0]);++j){
+            d.requestFrameStep(base,j<10?1:-1,j+1);
+            t.restart();
+            while(done!=j+1 && t.elapsed()<2000){QCoreApplication::processEvents();QThread::msleep(2);}
+            if(qAbs(selected-expected[j])>0.001)qWarning()<<"Frame"<<j<<"expected"<<expected[j]<<"got"<<selected;
+            CHECK(done==j+1 && qAbs(selected-expected[j])<0.001);
+            QImage image;double actual=0;
+            CHECK(d.popFrameIfReady(std::numeric_limits<double>::infinity(),image,actual));
+            CHECK(qAbs(actual-selected)<0.001 && !image.isNull());
+            base=selected;
+        }
+        d.closeMedia();
+        qInfo()<<"PASS: 21 VFR adjacent-frame steps including GOP boundaries";
     }
     qInfo()<<"PASS: English and Chinese resources, menu switching, translations, empty header, loaded media, persistent language, clip and playback state preserved.";
     return 0;
