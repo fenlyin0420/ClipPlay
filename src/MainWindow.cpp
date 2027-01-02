@@ -3,6 +3,7 @@
 #include "ui/PlayerStyle.h"
 #include "ui/VideoWidget.h"
 #include "ui/TimelineWidget.h"
+#include "ui/SeekPreview.h"
 #include "ui/OverlayHud.h"
 #include "ui/ExportDialog.h"
 #include "ffmpeg/FfmpegPath.h"
@@ -189,6 +190,7 @@ MainWindow::MainWindow(UiLanguage &language, QWidget *parent)
     timelineLayout->addWidget(m_timeline);
     root->addWidget(timelinePanel);
     setCentralWidget(central);
+    m_seekPreview = new SeekPreview(central, m_timeline, m_hud->scrubBar());
 
     m_segDock = new QDockWidget(this);
     m_segDock->setObjectName("segmentsDock");
@@ -676,6 +678,7 @@ void MainWindow::onToggleFullscreen()
 {
     if (!m_isFullscreen && !m_decoder.isOpen())
         return;
+    m_seekPreview->dismiss();
     m_isFullscreen = !m_isFullscreen;
     m_fullscreenExit->hide();
     m_fullscreenControlsHidden = false;
@@ -1328,6 +1331,7 @@ bool MainWindow::loadMedia(const QString &path, bool playImmediately)
     }
 
     m_currentFile = file.absoluteFilePath();
+    m_seekPreview->setSource(m_currentFile);
     rememberFile(m_currentFile);
     m_duration = m_decoder.duration();
     m_fps = m_decoder.fps() > 0 ? m_decoder.fps() : 25.0;
@@ -1356,6 +1360,7 @@ bool MainWindow::loadMedia(const QString &path, bool playImmediately)
 
 void MainWindow::closeMedia()
 {
+    m_seekPreview->setSource({});
     m_startupPending = false;
     cancelFrameSteps();
     m_tickTimer->stop();

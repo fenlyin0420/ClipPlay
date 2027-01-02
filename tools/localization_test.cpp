@@ -27,6 +27,7 @@
 #include "ui/PlayerStyle.h"
 #include "ui/ExportDialog.h"
 #include "ui/OverlayHud.h"
+#include "ui/TimelineWidget.h"
 #include "ui/VideoWidget.h"
 #define CHECK(x) do { if (!(x)) { qCritical() << "FAIL" << __LINE__ << #x; return 1; } } while(false)
 static QMenu *submenu(QMenu *menu, const QString &name) {
@@ -326,6 +327,73 @@ int main(int argc,char **argv){
         }
         d.closeMedia();
         qInfo()<<"PASS: 21 VFR adjacent-frame steps including GOP boundaries";
+    }
+    {
+        UiLanguage lang(app);
+        MainWindow w(lang);
+        w.show();
+        auto *timeline = w.findChild<TimelineWidget *>();
+        auto *scrub = w.findChild<HudScrub *>();
+        auto *preview = w.findChild<QWidget *>("seekPreview");
+        auto *image = w.findChild<QLabel *>("seekPreviewImage");
+        auto *previewTime = w.findChild<QLabel *>("seekPreviewTime");
+        auto *playTime = w.findChild<QLabel *>("timeReadout");
+        CHECK(timeline && scrub && preview && image && previewTime && playTime);
+        auto hover = [](QWidget *bar, int x) {
+            const QPoint pos(x, bar->height() / 2);
+            QMouseEvent event(QEvent::MouseMove, QPointF(pos), QPointF(bar->mapToGlobal(pos)),
+                              Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(bar, &event);
+        };
+        auto hasPreview = [&](double seconds) {
+            QElapsedTimer timer;
+            timer.start();
+            while (timer.elapsed() < 2000) {
+                QCoreApplication::processEvents();
+                if (preview->isVisible() && image->isVisible() && !image->pixmap().isNull() &&
+                    previewTime->text() == formatTime(seconds))
+                    return true;
+                QThread::msleep(2);
+            }
+            return false;
+        };
+        hover(timeline, timeline->width() / 2);
+        CHECK(preview->isHidden());
+        w.openFile(QString::fromLocal8Bit(argv[1]));
+        QMetaObject::invokeMethod(&w, "onStop", Qt::DirectConnection);
+        QCoreApplication::processEvents();
+        const QString pausedTime = playTime->text();
+        hover(timeline, 5);
+        CHECK(hasPreview(0.0));
+        const QImage first = image->pixmap().toImage();
+        hover(timeline, timeline->width() - 6);
+        CHECK(hasPreview(4.0) && first != image->pixmap().toImage());
+        CHECK(playTime->text() == pausedTime && hasHudText(w, "Play"));
+        QEvent leave(QEvent::Leave);
+        QCoreApplication::sendEvent(timeline, &leave);
+        CHECK(preview->isHidden());
+        hover(scrub, 7);
+        CHECK(hasPreview(0.0));
+        QMetaObject::invokeMethod(&w, "onToggleFullscreen", Qt::DirectConnection);
+        QCoreApplication::processEvents();
+        CHECK(preview->isHidden());
+        hover(scrub, scrub->width() - 7);
+        CHECK(hasPreview(4.0));
+        scrub->hide();
+        CHECK(preview->isHidden());
+        QMetaObject::invokeMethod(&w, "onToggleFullscreen", Qt::DirectConnection);
+        if (argc > 2) {
+            w.openFile(QString::fromLocal8Bit(argv[2]));
+            QCoreApplication::processEvents();
+            hover(timeline, 5);
+            CHECK(hasPreview(0.0));
+            hover(timeline, timeline->width() - 6);
+        }
+        w.close();
+        QCoreApplication::processEvents();
+        CHECK(preview->isHidden());
+        qInfo()<<"PASS: hover previews at both ends, windowed and fullscreen scrub bars,"
+                 " unchanged playback position, and dismissal on leave, hide or file close";
     }
     qInfo()<<"PASS: English and Chinese resources, menu switching, translations, empty header, loaded media, persistent language, clip and playback state preserved.";
     return 0;

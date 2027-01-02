@@ -11,6 +11,7 @@
 class VideoWidget;
 class TimelineWidget;
 class OverlayHud;
+class SeekPreview;
 class QPushButton;
 class QStackedWidget;
 class QTableWidget;
@@ -116,6 +117,7 @@ private:
     VideoWidget *m_video = nullptr;
     TimelineWidget *m_timeline = nullptr;
     OverlayHud *m_hud = nullptr;
+    SeekPreview *m_seekPreview = nullptr;
     QVBoxLayout *m_viewerLayout = nullptr;
     QWidget *m_header = nullptr;
     QWidget *m_timelinePanel = nullptr;

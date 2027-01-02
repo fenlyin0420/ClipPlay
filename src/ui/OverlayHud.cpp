@@ -56,7 +56,6 @@ HudScrub::HudScrub(QWidget *parent)
 void HudScrub::setDuration(double seconds)
 {
     m_duration = std::max(0.0, seconds);
-    setToolTip({});
     m_hoverX = -1;
     setEnabled(m_duration > 0);
     if (m_duration > 0) {
@@ -139,12 +138,15 @@ void HudScrub::mousePressEvent(QMouseEvent *event)
 
 void HudScrub::mouseMoveEvent(QMouseEvent *event)
 {
+    if (m_duration <= 0)
+        return;
     const int value = valueAt(event->position().x());
     const double time = value * m_duration / maximum();
     m_hoverX = positionAt(time);
     if (isSliderDown())
         setValue(value);
-    setToolTip(formatTime(time));
+    if (event->buttons() == Qt::NoButton)
+        emit hoverMoved(time, m_hoverX);
     update();
     event->accept();
 }
@@ -163,7 +165,6 @@ void HudScrub::mouseReleaseEvent(QMouseEvent *event)
 void HudScrub::leaveEvent(QEvent *event)
 {
     m_hoverX = -1;
-    setToolTip({});
     update();
     QSlider::leaveEvent(event);
 }

@@ -20,10 +20,12 @@ add_executable(ClipPlay WIN32 MACOSX_BUNDLE
     src/resources/player.qrc
     src/ui/VideoWidget.cpp
     src/ui/TimelineWidget.cpp
+    src/ui/SeekPreview.cpp
     src/ui/OverlayHud.cpp
     src/ui/PlayerStyle.cpp
     src/ui/ExportDialog.cpp
     src/ffmpeg/DecoderThread.cpp
+    src/ffmpeg/ThumbnailThread.cpp
     src/ffmpeg/AudioRing.cpp
     src/ffmpeg/TimeStretch.cpp
     src/ffmpeg/SegmentExporter.cpp

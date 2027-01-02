@@ -17,6 +17,7 @@ public:
     void setSegments(const QList<Segment> &segments);
 
 signals:
+    void hoverMoved(double seconds, int x);
     void seekRequested(double seconds);
 
 protected:
@@ -52,6 +53,7 @@ public:
     void setFullscreen(bool fullscreen);
     void retranslateUi();
     void activity();
+    HudScrub *scrubBar() const { return m_scrub; }
 
 signals:
     void playPauseClicked();

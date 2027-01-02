@@ -22,6 +22,7 @@ public:
     void setSelectedIndex(int index);                 // -1 无选中
 
 signals:
+    void hoverMoved(double seconds, int x);
     void scrubMoved(double seconds);                  // 拖动中（实时 seek）
     void scrubFinished();
     void segmentGeometryChanged(int index, double start, double end);

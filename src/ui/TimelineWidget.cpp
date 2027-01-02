@@ -28,7 +28,6 @@ void TimelineWidget::setDuration(double seconds)
     m_hoverX = -1;
     m_mode = Mode::None;
     m_modeIndex = -1;
-    setToolTip({});
     update();
 }
 
@@ -303,10 +302,10 @@ void TimelineWidget::mouseMoveEvent(QMouseEvent *event)
     const QPoint pos = event->position().toPoint();
     if (m_mode == Mode::None) {
         updateCursor(pos);
-        if (m_duration > 0) {
+        if (m_duration > 0 && event->buttons() == Qt::NoButton) {
             const double time = posToSeconds(pos.x());
             m_hoverX = secondsToPos(time);
-            setToolTip(formatTime(time));
+            emit hoverMoved(time, m_hoverX);
             update();
         }
         QWidget::mouseMoveEvent(event);
@@ -401,6 +400,5 @@ void TimelineWidget::leaveEvent(QEvent *)
 {
     m_hoverX = -1;
     unsetCursor();
-    setToolTip(QString());
     update();
 }
